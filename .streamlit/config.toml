@@ -1,0 +1,54 @@
+[server]
+headless = true
+enableStaticServing = true
+maxUploadSize = 200
+
+[browser]
+gatherUsageStats = false
+
+[client]
+toolbarMode = "viewer"
+showErrorDetails = "stacktrace"
+
+# Sofia Sans е шрифтът на Столична община (OFL). Файловете са локални, апът работи и без интернет.
+[theme]
+font = "'Sofia Sans', system-ui, sans-serif"
+headingFont = "'Sofia Sans', system-ui, sans-serif"
+baseFontSize = 16
+headingFontSizes = ["1.75rem", "1.3rem", "1.1rem"]
+headingFontWeights = [750, 700, 700]
+baseRadius = "6px"
+buttonRadius = "6px"
+showWidgetBorder = true
+
+[[theme.fontFaces]]
+family = "Sofia Sans"
+url = "app/static/fonts/sofia-sans-latin.woff2"
+weight = "1 1000"
+unicodeRange = "U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215"
+
+[[theme.fontFaces]]
+family = "Sofia Sans"
+url = "app/static/fonts/sofia-sans-cyrillic.woff2"
+weight = "1 1000"
+unicodeRange = "U+0301, U+0400-045F, U+0490-0491, U+2116"
+
+[theme.dark]
+primaryColor = "#dfe5e9"
+backgroundColor = "#14181b"
+secondaryBackgroundColor = "#1c2126"
+textColor = "#edf0f2"
+borderColor = "#2f373e"
+dataframeBorderColor = "#2f373e"
+dataframeHeaderBackgroundColor = "#1c2126"
+linkColor = "#edf0f2"
+
+[theme.light]
+primaryColor = "#22292f"
+backgroundColor = "#f3f5f6"
+secondaryBackgroundColor = "#ffffff"
+textColor = "#1b2024"
+borderColor = "#d8dee2"
+dataframeBorderColor = "#d8dee2"
+dataframeHeaderBackgroundColor = "#ffffff"
+linkColor = "#1b2024"

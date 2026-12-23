@@ -1,0 +1,348 @@
+"""SQLite. Всяка операция отваря собствена връзка, защото Streamlit работи с нишки."""
+from __future__ import annotations
+
+import json
+import re
+import sqlite3
+from contextlib import contextmanager
+from datetime import date, datetime
+from pathlib import Path
+
+from .config import BACKUP_DIR, BGN_PER_EUR, COMMON, DB_PATH, DEFAULT_PROPERTIES
+from .pdf import Bill
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS properties (
+    key TEXT PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE,
+    sort INTEGER NOT NULL
+);
+-- партида при доставчика -> апартамент; попълва се сама при първа фактура
+CREATE TABLE IF NOT EXISTS accounts (
+    provider TEXT NOT NULL,
+    account TEXT NOT NULL,
+    property TEXT REFERENCES properties(key),
+    address TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (provider, account)
+);
+CREATE TABLE IF NOT EXISTS documents (
+    id INTEGER PRIMARY KEY,
+    provider TEXT NOT NULL,
+    account TEXT NOT NULL,
+    doc_type TEXT NOT NULL,
+    number TEXT NOT NULL,
+    issue_date TEXT NOT NULL,
+    due_date TEXT,
+    period_start TEXT NOT NULL,
+    period_end TEXT NOT NULL,
+    currency TEXT NOT NULL,
+    net REAL NOT NULL,
+    vat REAL NOT NULL,
+    total REAL NOT NULL,
+    consumption REAL,
+    unit TEXT,
+    details TEXT NOT NULL DEFAULT '{}',
+    warnings TEXT NOT NULL DEFAULT '[]',
+    paid INTEGER NOT NULL DEFAULT 0,
+    filename TEXT NOT NULL,
+    stored_path TEXT NOT NULL,
+    sha256 TEXT NOT NULL,
+    imported_at TEXT NOT NULL,
+    UNIQUE (provider, number),
+    FOREIGN KEY (provider, account) REFERENCES accounts(provider, account)
+);
+-- месечни разходи без фактура; нова цена = нов ред с нова начална дата
+CREATE TABLE IF NOT EXISTS recurring (
+    id INTEGER PRIMARY KEY,
+    service TEXT NOT NULL,
+    property TEXT NOT NULL REFERENCES properties(key),
+    amount REAL NOT NULL,
+    per TEXT NOT NULL CHECK (per IN ('month', 'year')),
+    speed_mbps REAL,
+    valid_from TEXT NOT NULL,
+    backfill INTEGER NOT NULL DEFAULT 1  -- същата цена и за месеците преди началото, ако за тях няма друга сума
+);
+-- ръчно въведена сума за един конкретен месец (например по-висока сметка за телефон)
+CREATE TABLE IF NOT EXISTS overrides (
+    service TEXT NOT NULL,
+    property TEXT NOT NULL REFERENCES properties(key),
+    month TEXT NOT NULL,
+    amount REAL NOT NULL,
+    PRIMARY KEY (service, property, month)
+);
+CREATE TABLE IF NOT EXISTS tax_items (
+    id INTEGER PRIMARY KEY,
+    label TEXT NOT NULL,
+    reference TEXT NOT NULL DEFAULT '',
+    property TEXT NOT NULL REFERENCES properties(key)
+);
+CREATE TABLE IF NOT EXISTS taxes (
+    item_id INTEGER NOT NULL REFERENCES tax_items(id) ON DELETE CASCADE,
+    year INTEGER NOT NULL,
+    amount REAL NOT NULL,
+    PRIMARY KEY (item_id, year)
+);
+CREATE TABLE IF NOT EXISTS expenses (
+    id INTEGER PRIMARY KEY,
+    month TEXT NOT NULL,
+    service TEXT NOT NULL,
+    property TEXT NOT NULL REFERENCES properties(key),
+    label TEXT NOT NULL DEFAULT '',
+    amount REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+"""
+
+DATE_FIELDS = ("issue_date", "due_date", "period_start", "period_end")
+# Думи, които има във всеки адрес и не говорят за кой апартамент става дума
+NOISE = {"СОФИЯ", "ГРАД", "УЛИЦА", "БУЛЕВАРД", "АПАРТАМЕНТ", "ВХОД", "ЕТАЖ", "БЛОК", "ЖК"}
+
+
+def to_eur(amount: float, currency: str) -> float:
+    return amount / BGN_PER_EUR if currency == "BGN" else amount
+
+
+def words(address: str) -> set[str]:
+    return {w for w in re.findall(r"[А-ЯA-Z]{4,}", address.upper()) if w not in NOISE}
+
+
+class Store:
+    def __init__(self, path: Path = DB_PATH):
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with self._db() as db:
+            db.executescript(SCHEMA)
+            if "backfill" not in {r["name"] for r in db.execute("PRAGMA table_info(recurring)")}:  # база от v2
+                db.execute("ALTER TABLE recurring ADD COLUMN backfill INTEGER NOT NULL DEFAULT 1")
+            if not db.execute("SELECT 1 FROM properties").fetchone():
+                db.executemany("INSERT INTO properties VALUES (?, ?, ?)",
+                               [(k, n, i) for i, (k, n) in enumerate(DEFAULT_PROPERTIES)])
+
+    @contextmanager
+    def _db(self):
+        db = sqlite3.connect(self.path, timeout=30)
+        db.row_factory = sqlite3.Row
+        db.execute("PRAGMA foreign_keys = ON")
+        try:
+            with db:  # commit при успех, rollback при грешка
+                yield db
+        finally:
+            db.close()
+
+    def _all(self, sql: str, args: tuple = ()) -> list[dict]:
+        with self._db() as db:
+            return [dict(r) for r in db.execute(sql, args)]
+
+    def revision(self) -> int:
+        """Сменя се при всеки запис; ключ за кеша."""
+        return self.path.stat().st_mtime_ns
+
+    # ---------- апартаменти ----------
+
+    def properties(self) -> dict[str, str]:
+        """ключ -> име; „Общи“ е винаги последно."""
+        return {r["key"]: r["name"] for r in self._all(
+            "SELECT key, name FROM properties ORDER BY key = ?, sort", (COMMON,))}
+
+    def add_property(self, name: str) -> str:
+        name = name.strip()
+        for key, existing in self.properties().items():
+            if existing.lower() == name.lower():
+                return key
+        with self._db() as db:
+            n = db.execute("SELECT MAX(sort) + 1 FROM properties").fetchone()[0]
+            db.execute("INSERT INTO properties VALUES (?, ?, ?)", (f"p{n}", name, n))
+        return f"p{n}"
+
+    # ---------- партиди ----------
+
+    def accounts(self) -> list[dict]:
+        return self._all("SELECT * FROM accounts ORDER BY provider, account")
+
+    def assign_account(self, provider: str, account: str, prop: str | None) -> None:
+        with self._db() as db:
+            db.execute("UPDATE accounts SET property = ? WHERE provider = ? AND account = ?",
+                       (prop, provider, account))
+
+    def _guess_property(self, address: str) -> str | None:
+        """По име на квартала; иначе по съвпадащи думи с адрес, който вече е познат."""
+        upper = address.upper()
+        props = self.properties()
+        for key, name in props.items():
+            if key != COMMON and name.upper() in upper:
+                return key
+        mine, best = words(address), {}
+        for row in self.accounts():
+            if row["property"]:
+                n = len(mine & words(row["address"]))
+                best[row["property"]] = max(best.get(row["property"], 0), n)
+        ranked = sorted(best.items(), key=lambda kv: -kv[1])
+        if ranked and ranked[0][1] >= 2 and (len(ranked) == 1 or ranked[0][1] > ranked[1][1]):
+            return ranked[0][0]
+        return None
+
+    def resolve_accounts(self) -> None:
+        """Втори опит за непознатите: друга фактура може вече да е дала адреса."""
+        for row in self.accounts():
+            if row["property"] is None and (prop := self._guess_property(row["address"])):
+                self.assign_account(row["provider"], row["account"], prop)
+
+    # ---------- документи ----------
+
+    def find_document(self, provider: str, number: str) -> dict | None:
+        rows = self._all("SELECT * FROM documents WHERE provider = ? AND number = ?", (provider, number))
+        return rows[0] if rows else None
+
+    def find_hash(self, sha256: str) -> dict | None:
+        rows = self._all("SELECT * FROM documents WHERE sha256 = ?", (sha256,))
+        return rows[0] if rows else None
+
+    def save_document(self, bill: Bill, filename: str, stored_path: str, sha256: str) -> int:
+        guess = self._guess_property(bill.address)
+        fields = {
+            "provider": bill.provider, "account": bill.account, "doc_type": bill.doc_type, "number": bill.number,
+            **{f: d.isoformat() if (d := getattr(bill, f)) else None for f in DATE_FIELDS},
+            "currency": bill.currency, "net": bill.net, "vat": bill.vat, "total": bill.total,
+            "consumption": bill.consumption, "unit": bill.unit,
+            "details": json.dumps(bill.details, ensure_ascii=False),
+            "warnings": json.dumps(bill.warnings, ensure_ascii=False),
+            "filename": filename, "stored_path": stored_path, "sha256": sha256,
+            "imported_at": datetime.now().isoformat(timespec="seconds"),
+        }
+        update = ", ".join(f"{k} = excluded.{k}" for k in fields if k not in ("provider", "number"))
+        with self._db() as db:
+            db.execute("INSERT INTO accounts VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING",
+                       (bill.provider, bill.account, guess, bill.address))
+            db.execute(
+                f"INSERT INTO documents ({', '.join(fields)}) VALUES ({', '.join('?' * len(fields))}) "
+                f"ON CONFLICT (provider, number) DO UPDATE SET {update}", tuple(fields.values()))
+            return db.execute("SELECT id FROM documents WHERE provider = ? AND number = ?",
+                              (bill.provider, bill.number)).fetchone()[0]
+
+    def documents(self) -> list[dict]:
+        rows = self._all(
+            "SELECT d.*, a.property, a.address FROM documents d JOIN accounts a USING (provider, account) "
+            "ORDER BY d.period_end DESC, d.issue_date DESC, d.id DESC")
+        for r in rows:
+            r["details"], r["warnings"] = json.loads(r["details"]), json.loads(r["warnings"])
+            for f in DATE_FIELDS:
+                r[f] = date.fromisoformat(r[f]) if r[f] else None
+            r["total_eur"] = to_eur(r["total"], r["currency"])
+        return rows
+
+    def delete_document(self, doc_id: int) -> None:
+        with self._db() as db:
+            db.execute("DELETE FROM documents WHERE id = ?", (doc_id,))
+            db.execute("DELETE FROM accounts WHERE NOT EXISTS (SELECT 1 FROM documents d "
+                       "WHERE d.provider = accounts.provider AND d.account = accounts.account)")
+
+    def set_paid(self, doc_id: int, paid: bool) -> None:
+        with self._db() as db:
+            db.execute("UPDATE documents SET paid = ? WHERE id = ?", (int(paid), doc_id))
+
+    # ---------- постоянни разходи ----------
+
+    def recurring(self) -> list[dict]:
+        return self._all("SELECT * FROM recurring ORDER BY service, property, valid_from")
+
+    def set_tariff(self, service: str, prop: str, amount: float, per: str, valid_from: str,
+                   speed_mbps: float | None = None, backfill: bool = False) -> None:
+        """Нова цена от даден месец. Ако от същия месец вече има цена, само я поправя."""
+        key = (service, prop, valid_from)
+        with self._db() as db:
+            fixed = db.execute("UPDATE recurring SET amount = ?, per = ?, speed_mbps = ? "
+                               "WHERE service = ? AND property = ? AND valid_from = ?", (amount, per, speed_mbps, *key))
+            if not fixed.rowcount:
+                db.execute("INSERT INTO recurring (service, property, valid_from, amount, per, speed_mbps, backfill) "
+                           "VALUES (?, ?, ?, ?, ?, ?, ?)", (*key, amount, per, speed_mbps, int(backfill)))
+
+    def delete_tariff(self, tariff_id: int) -> None:
+        with self._db() as db:
+            db.execute("DELETE FROM recurring WHERE id = ?", (tariff_id,))
+
+    def overrides(self) -> dict[tuple[str, str, str], float]:
+        return {(r["service"], r["property"], r["month"]): r["amount"] for r in self._all("SELECT * FROM overrides")}
+
+    def set_overrides(self, changes: dict[tuple[str, str, str], float | None]) -> None:
+        """(услуга, апартамент, месец) -> сума; None маха ръчната сума и връща редовната."""
+        with self._db() as db:
+            for key, amount in changes.items():
+                db.execute("DELETE FROM overrides WHERE service = ? AND property = ? AND month = ?", key)
+                if amount is not None:
+                    db.execute("INSERT INTO overrides VALUES (?, ?, ?, ?)", (*key, amount))
+
+    def taxes(self) -> list[dict]:
+        """[{id, label, reference, property, amounts: {година: сума}}]"""
+        items = {r["id"]: {**r, "amounts": {}} for r in self._all("SELECT * FROM tax_items ORDER BY id")}
+        for r in self._all("SELECT * FROM taxes"):
+            items[r["item_id"]]["amounts"][r["year"]] = r["amount"]
+        return list(items.values())
+
+    def replace_taxes(self, items: list[dict]) -> None:
+        with self._db() as db:
+            db.execute("DELETE FROM tax_items")
+            for it in items:
+                cur = db.execute("INSERT INTO tax_items (label, reference, property) VALUES (?, ?, ?)",
+                                 (it["label"], it.get("reference", ""), it["property"]))
+                db.executemany("INSERT INTO taxes VALUES (?, ?, ?)",
+                               [(cur.lastrowid, int(y), a) for y, a in it["amounts"].items() if a is not None])
+
+    def expenses(self) -> list[dict]:
+        return self._all("SELECT * FROM expenses ORDER BY month DESC, id")
+
+    def add_expense(self, month: str, service: str, prop: str, label: str, amount: float) -> None:
+        with self._db() as db:
+            db.execute("INSERT INTO expenses (month, service, property, label, amount) VALUES (?, ?, ?, ?, ?)",
+                       (month, service, prop, label, amount))
+
+    def replace_expenses(self, rows: list[dict]) -> None:
+        with self._db() as db:
+            db.execute("DELETE FROM expenses")
+            db.executemany("INSERT INTO expenses (month, service, property, label, amount) "
+                           "VALUES (:month, :service, :property, :label, :amount)", rows)
+
+    # ---------- настройки, начални данни, архив ----------
+
+    def get_meta(self, key: str, default: str = "") -> str:
+        rows = self._all("SELECT value FROM meta WHERE key = ?", (key,))
+        return rows[0]["value"] if rows else default
+
+    def set_meta(self, key: str, value: str) -> None:
+        with self._db() as db:
+            db.execute("INSERT INTO meta VALUES (?, ?) ON CONFLICT DO UPDATE SET value = excluded.value", (key, value))
+
+    def load_seed(self, path: Path) -> bool:
+        """Зарежда seed.json веднъж. После всичко се редактира от апа и файлът не се чете повече."""
+        if self.get_meta("seeded") or not path.is_file():
+            return False
+        seed = json.loads(path.read_text(encoding="utf-8"))
+        by_name = {name: key for key, name in self.properties().items()}
+
+        def prop(row: dict) -> dict:
+            name = row.get("property", "Общи")
+            return {**row, "property": by_name.get(name) or self.add_property(name)}
+
+        if not self.recurring():
+            for r in map(prop, seed.get("recurring", [])):
+                self.set_tariff(r["service"], r["property"], r["amount"], r["per"], r["valid_from"], r.get("speed_mbps"),
+                                backfill=r.get("backfill", True))
+        if not self.taxes():
+            self.replace_taxes([prop(r) for r in seed.get("taxes", [])])
+        self.set_meta("seeded", datetime.now().isoformat(timespec="seconds"))
+        return True
+
+    def backup(self, directory: Path = BACKUP_DIR, keep: int = 14) -> Path | None:
+        """Едно копие на ден, пазят се последните `keep`."""
+        directory.mkdir(parents=True, exist_ok=True)
+        target = directory / f"bills-{date.today().isoformat()}.db"
+        if target.exists():
+            return None
+        with self._db() as db:
+            copy = sqlite3.connect(target)
+            try:
+                db.backup(copy)
+            finally:
+                copy.close()
+        for old in sorted(directory.glob("bills-*.db"))[:-keep]:
+            old.unlink()
+        return target

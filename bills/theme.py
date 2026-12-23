@@ -1,0 +1,156 @@
+"""Цветове и CSS. Цвят = нещо конкретно (услуга или апартамент) и не се сменя при филтриране.
+
+Комбинациите са проверени за далтонизъм и контраст върху съответния фон (тъмен и светъл).
+Интерфейсът е без цвят нарочно: цветни са само данните.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import streamlit as st
+
+
+@dataclass(frozen=True)
+class Tokens:
+    surface: str
+    ink: str
+    muted: str
+    grid: str
+    axis: str
+    water: str
+    electricity: str
+    heating: str
+    fixed: str
+    electricity_night: str   # по-тъмна стъпка на същия цвят: част от тока
+    heating_water: str       # същото за топлата вода в парното
+    properties: tuple[str, ...]
+    common: str
+
+
+DARK = Tokens(
+    surface="#1c2126", ink="#edf0f2", muted="#a3adb5", grid="#2c333a", axis="#4a555e",
+    water="#338ced", electricity="#d28e05", heating="#d8453a", fixed="#76828c",
+    electricity_night="#7d5a12", heating_water="#8d443e",
+    properties=("#9887ef", "#00a888"), common="#76828c",
+)
+LIGHT = Tokens(
+    surface="#ffffff", ink="#1b2024", muted="#5c6870", grid="#e4e8eb", axis="#bcc5cb",
+    water="#257de0", electricity="#e0a100", heating="#d8402f", fixed="#929ea7",
+    electricity_night="#8a6300", heating_water="#e79a90",
+    properties=("#6a4ce2", "#00b894"), common="#929ea7",
+)
+
+
+def tokens() -> Tokens:
+    return LIGHT if st.context.theme.type == "light" else DARK
+
+
+def service_color(t: Tokens, service: str) -> str:
+    return getattr(t, service) if service in ("water", "electricity", "heating") else t.fixed
+
+
+def property_color(t: Tokens, key: str, order: list[str]) -> str:
+    """Третият и следващите апартаменти са в неутрален цвят: повече проверени цветове няма."""
+    named = [k for k in order if k != "common"]
+    i = named.index(key) if key in named else 99
+    return t.properties[i] if i < len(t.properties) else t.common
+
+
+def css(t: Tokens) -> str:
+    return f"""
+<style>
+.block-container, [data-testid="stMainBlockContainer"] {{ max-width: 1240px; padding-top: 4.5rem; }}
+.stCard {{ background: {t.surface}; }}
+.b-muted {{ color: {t.muted}; }}
+.b-num {{ font-variant-numeric: tabular-nums; }}
+
+/* броячът: черни барабани за евро, червени за центове, като на водомер */
+.b-meter {{ display: flex; align-items: flex-end; gap: 3px; margin: .35rem 0 .9rem; }}
+.b-meter i {{
+  font-style: normal; font-weight: 700; font-size: 3.4rem; line-height: 1; color: #fff;
+  min-width: 2.35rem; padding: .5rem .2rem .55rem; text-align: center; border-radius: 4px;
+  background: linear-gradient(#050607 0, #23292e 26%, #23292e 74%, #050607 100%);
+}}
+.b-meter i.c {{ background: linear-gradient(#5c0f0a 0, #b52a1f 26%, #b52a1f 74%, #5c0f0a 100%); }}
+.b-meter b {{ font-size: 3rem; line-height: 1; padding: 0 .1rem .25rem; }}
+.b-meter span {{ font-size: 2rem; line-height: 1; padding: 0 0 .55rem .45rem; font-weight: 600; }}
+.b-meter small {{ font-size: 1.1rem; line-height: 1; padding: 0 0 .7rem .3rem; }}
+
+.b-lead {{ font-size: 1.1rem; line-height: 1.5; max-width: 34rem; margin: 0; }}
+
+/* име, лента, сума */
+.b-bars {{ display: grid; grid-template-columns: max-content 1fr max-content; gap: .5rem .9rem; align-items: center; }}
+.b-bars u {{ display: block; height: 8px; border-radius: 0 4px 4px 0; text-decoration: none; min-width: 2px; }}
+.b-bars span:nth-child(3n) {{ text-align: right; font-weight: 600; font-variant-numeric: tabular-nums; }}
+
+.b-stats {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(138px, 1fr)); gap: 1.2rem 1.5rem;
+            border-top: 1px solid {t.grid}; border-bottom: 1px solid {t.grid}; padding: 1rem 0; margin: .4rem 0; }}
+.b-stats div > b {{ display: block; font-size: 1.55rem; line-height: 1.25; font-weight: 700; }}
+.b-stats small {{ color: {t.muted}; font-size: .9rem; }}
+
+table.b-table {{ width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }}
+table.b-table th {{ color: {t.muted}; font-weight: 500; text-align: right; padding: .35rem .5rem; font-size: .92rem; }}
+table.b-table td {{ text-align: right; padding: .5rem .5rem; border-top: 1px solid {t.grid}; white-space: nowrap; }}
+table.b-table th:first-child, table.b-table td:first-child {{ text-align: left; padding-left: 0; }}
+table.b-table th:last-child, table.b-table td:last-child {{ padding-right: 0; }}
+table.b-table.text th:not(:last-child), table.b-table.text td:not(:last-child) {{ text-align: left; }}
+table.b-table tr.sum td {{ font-weight: 700; border-top: 1px solid {t.axis}; }}
+.b-key {{ display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: .5rem; }}
+.b-scroll {{ overflow-x: auto; }}
+.b-scroll.b-latest {{ direction: rtl; }}  /* на тесен екран започва от последните месеци */
+.b-scroll.b-latest > * {{ direction: ltr; }}
+
+/* редове с бутон: име, сума, действие */
+[class*="st-key-line_"] {{ border-top: 1px solid {t.grid}; padding: .4rem 0; min-height: 2.9rem; }}
+[class*="st-key-line_"] [data-testid="stBaseButton-tertiary"] {{ min-height: 2rem; padding-top: 0; padding-bottom: 0; }}
+[class*="st-key-line_"] small {{ font-size: .9rem; }}
+.b-r {{ text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }}
+.b-strong {{ font-weight: 700; }}
+.b-indent:not(.b-r) {{ padding-left: 1.1rem; }}
+[class*="st-key-line_cost_head"] {{ border-top: 0; padding-top: 0; min-height: 0; }}
+[class*="st-key-line_cost_sum_"], [class*="st-key-line_cost_total"] {{ border-top-color: {t.axis}; }}
+
+/* графика, в която колоните се кликат */
+[class*="st-key-pick_"] .nsewdrag {{ cursor: pointer; }}
+
+/* кой месец има фактура */
+.b-cover {{ display: grid; gap: 3px; align-items: center; font-size: .85rem; min-width: max-content; }}
+.b-cover i {{ display: block; height: 16px; border-radius: 3px; }}
+.b-cover > span {{ position: sticky; left: 0; background: {t.surface}; padding-right: .4rem; z-index: 1; }}
+.b-cover i.no {{ border: 1px solid {t.grid}; }}
+.b-cover i.gap {{ border: 2px solid {t.heating}; }}
+.b-cover i.wait {{ border: 1.5px dashed {t.muted}; }}
+.b-cover em {{ font-style: normal; color: {t.muted}; white-space: nowrap; width: 0; }}  /* годината не разпъва колоната */
+
+/* поясненията: Streamlit ги прави с прозрачност и в светлата тема са под 4,5:1 */
+[data-testid="stCaptionContainer"], [data-testid="stCardCaption"] {{ opacity: 1; }}
+[data-testid="stCaptionContainer"] *, [data-testid="stCardCaption"] * {{ color: {t.muted}; }}
+[data-testid="stCaptionContainer"] code {{ color: {t.ink}; background: {t.grid}; }}
+
+/* Streamlit пише с бяло върху основния бутон, а в тъмната тема той е светъл */
+[data-testid="stBaseButton-primary"]:not(:disabled), [data-testid="stBaseButton-primary"]:not(:disabled) * {{
+  color: {t.surface};
+}}
+
+/* избраните стойности във филтъра */
+[data-testid="stMultiSelect"] [data-tag], [data-testid="stMultiSelect"] [data-tag] * {{
+  background-color: {t.grid}; color: {t.ink};
+}}
+
+/* полето за качване няма превод в Streamlit */
+[data-testid="stFileUploaderDropzone"] button {{ font-size: 0; }}
+[data-testid="stFileUploaderDropzone"] button p,
+[data-testid="stFileUploaderDropzoneInstructions"] * {{ font-size: 0 !important; }}
+[data-testid="stFileUploaderDropzone"] button::after {{ content: "Избери файлове"; font-size: 1rem; }}
+[data-testid="stFileUploaderDropzoneInstructions"]::after {{ content: "или ги провлачи тук"; color: {t.muted}; }}
+
+@media (max-width: 640px) {{
+  .b-meter i {{ font-size: 2.5rem; min-width: 1.75rem; }}
+  .b-meter b {{ font-size: 2.2rem; }}
+  .b-indent:not(.b-r) {{ padding-left: .6rem; }}
+  [class*="st-key-line_"] [data-testid="stBaseButton-tertiary"] {{ padding-left: 0; padding-right: 0; }}
+  table.b-table {{ font-size: .92rem; }}
+  table.b-table th, table.b-table td {{ padding-left: .2rem; padding-right: .2rem; }}
+  table.b-table td:first-child {{ white-space: normal; min-width: 7.5rem; }}
+}}
+</style>"""

@@ -1,8 +1,19 @@
+# Лични данни: никога в Git
 data/
+*.pdf
 *.xlsx
 *.xlsm
 *.csv
+*.zip
+*.7z
+*.tar.gz
+*.patch
+*.db
+seed.json
+
 __pycache__/
 *.pyc
-.streamlit/
+.pytest_cache/
+.ruff_cache/
+.streamlit/secrets.toml
 .DS_Store

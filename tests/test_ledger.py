@@ -1,0 +1,230 @@
+"""Кой месец колко струва."""
+from datetime import date
+
+import factory as f
+import pandas as pd
+import pytest
+
+from bills import insights, ledger, usage
+from bills import months as mm
+
+D = date
+TODAY = D(2026, 12, 23)
+
+
+def amount(book, month, prop="lyulin", service=None):
+    df = book.select(prop, [month])
+    return df[df["service"] == service]["amount"].sum() if service else df["amount"].sum()
+
+
+def forecast(month: str, number: str, **kw) -> str:
+    start, end = mm.bounds(month)
+    return f.toplo(number, start, end, real=False, due=end, currency="лв.", **kw)
+
+
+def test_three_billing_calendars_give_the_same_month():
+    assert list(mm.spread(D(2026, 11, 4), D(2026, 12, 3))) == ["2026-11"]    # ток
+    assert list(mm.spread(D(2026, 10, 16), D(2026, 11, 15))) == ["2026-11"]  # вода
+    assert list(mm.spread(D(2026, 11, 1), D(2026, 11, 30))) == ["2026-11"]   # парно
+
+
+def test_long_period_is_split_by_days():
+    shares = mm.spread(D(2026, 10, 5), D(2026, 11, 25))
+    assert shares == {"2026-10": pytest.approx(27 / 52), "2026-11": pytest.approx(25 / 52)}
+
+
+def test_annual_reconciliation_replaces_the_forecasts(store, load):
+    """Годината струва колкото изравнителната плюс таксите, а не прогнозните плюс изравнителната."""
+    months = mm.span("2024-05", "2025-04")
+    heat = {m: 0.5 if m[5:] in ("11", "12", "01", "02", "03") else 0.0 for m in months}
+    texts = [forecast(m, f"17000000{i:02d}", hot=0.1, heating=heat[m]) for i, m in enumerate(months, 10)]
+    credited = [(f"{m[5:]}.{m[:4]}", f"17000000{i:02d}", round((0.1 + heat[m]) * 100 * 1.2, 2))
+                for i, m in enumerate(months, 10)]
+    annual = f.toplo_annual("1030000001", D(2024, 5, 1), D(2025, 4, 30), [
+        (D(2024, 5, 1), D(2024, 6, 30), 0.0, 0.05, 100.0, 20), (D(2024, 7, 1), D(2025, 4, 30), 3.0, 0.4, 100.0, 20)],
+        credited, issued=D(2025, 6, 30))
+    load(*texts, annual)
+    book = ledger.build(store.documents(), today=TODAY)
+    leva = book.rows["amount"].sum() * 1.95583
+    assert leva == pytest.approx((3.45 * 100) * 1.2 + 12 * 3 * 1.2, abs=0.05)
+    heating = usage.heating(store.documents(), "lyulin")
+    assert heating.heating["2024-08"] == 0 and heating.heating["2025-01"] == pytest.approx(600)
+    assert sum(heating.hot_water.values()) == pytest.approx(450)
+
+
+def test_annual_without_the_forecast_invoices_still_adds_up(store, load):
+    credited = [(f"{(m - 1) % 12 + 1:02d}.{2023 + (m > 12)}", f"17000000{m:02d}", 50.0 + m) for m in range(5, 17)]
+    load(f.toplo_annual("1030000001", D(2023, 5, 1), D(2024, 4, 30),
+                        [(D(2023, 5, 1), D(2024, 4, 30), 3.0, 1.0, 100.0, 20)], credited, issued=D(2024, 6, 30)))
+    book = ledger.build(store.documents(), today=TODAY)
+    assert book.months[0] == "2023-05" and book.rows["amount"].sum() * 1.95583 == pytest.approx(480)
+
+
+def test_missing_invoice_is_found_and_can_be_filled_by_hand(store, load):
+    def water(n, start, end):
+        return f.voda(f"01000000{n:02d}", start, end, 8, issued=end, due=end)
+    load(water(1, D(2024, 6, 19), D(2024, 7, 18)), water(3, D(2024, 8, 21), D(2024, 9, 17)))
+    book = ledger.build(store.documents(), today=TODAY)
+    assert book.missing == {"2024-08": [("lyulin", "water")]}
+    assert book.last_complete() == "2024-09" and book.last_complete(months=["2024-07", "2024-08"]) == "2024-07"
+    by_hand = [{"month": "2024-08", "service": "water", "property": "lyulin", "label": "", "amount": 12.0}]
+    book = ledger.build(store.documents(), expenses=by_hand, today=TODAY)
+    assert not book.missing and amount(book, "2024-08") == 12.0
+
+
+@pytest.fixture
+def two_flats(store, load):
+    """Люлин от януари 2026, Овча купел от октомври 2026."""
+    for m in mm.span("2026-01", "2026-11"):
+        start, end = mm.bounds(m)
+        load(f.electrohold(f"04000{m.replace('-', '')}", start, end, issued=end, due=end))
+    for m in ("2026-10", "2026-11"):
+        start, end = mm.bounds(m)
+        load(f.voda(f"01{m.replace('-', '')}00", start, end, 2, issued=end, due=end, account="2000000002", address=f.OVCHA))
+    return store.documents()
+
+
+def plan(service, prop, value, per="month", since="2026-03", speed=None):
+    return {"service": service, "property": prop, "amount": value, "per": per, "speed_mbps": speed, "valid_from": since}
+
+
+def test_new_price_does_not_rewrite_old_months(two_flats):
+    prices = [plan("phone", "common", 10.0), plan("phone", "common", 12.5, since="2026-09")]
+    book = ledger.build(two_flats, prices, today=TODAY)
+    assert [amount(book, m, "common") for m in ("2026-08", "2026-09", "2026-11")] == [10.0, 12.5, 12.5]
+    first = book.select("common", ["2026-01"]).iloc[0]
+    assert (first["amount"], first["source"]) == (10.0, "assumed")  # преди началната дата: приета и обозначена
+
+
+def test_price_zero_stops_the_cost(two_flats):
+    prices = [plan("phone", "common", 10.0), plan("phone", "common", 0.0, since="2026-10")]
+    book = ledger.build(two_flats, prices, today=TODAY)
+    assert book.select("common")["month"].max() == "2026-09"
+
+
+def test_new_cost_does_not_appear_in_the_months_before_it(two_flats):
+    """„Важи от“ е началото му, освен ако изрично не е отбелязано, че е плащан и преди."""
+    new = plan("other", "common", 5.0, since="2026-11")
+    book = ledger.build(two_flats, [{**new, "backfill": 0}], today=TODAY)
+    assert book.select("common")["month"].tolist() == ["2026-11"]
+    book = ledger.build(two_flats, [{**new, "backfill": 1}], today=TODAY)
+    assert book.select("common")["month"].min() == "2026-01"
+
+
+def test_one_month_can_be_overridden(two_flats):
+    book = ledger.build(two_flats, [plan("phone", "common", 10.0)], {("phone", "common", "2026-07"): 25.4}, today=TODAY)
+    assert amount(book, "2026-07", "common") == 25.4 and amount(book, "2026-08", "common") == 10.0
+
+
+def test_costs_do_not_start_before_the_flat_does(two_flats):
+    book = ledger.build(two_flats, [plan("internet", "ovcha_kupel", 60.0, "year", since="2026-11")], today=TODAY)
+    months = book.select("ovcha_kupel")
+    assert set(months["month"]) == {"2026-10", "2026-11"}
+    assert months[months["service"] == "internet"]["amount"].tolist() == [5.0, 5.0]
+
+
+def test_one_off_cost_before_the_first_invoice_is_not_lost(two_flats):
+    repair = [{"month": "2025-11", "service": "other", "property": "lyulin", "label": "Ремонт", "amount": 300.0}]
+    book = ledger.build(two_flats, expenses=repair, today=TODAY)
+    assert book.months[0] == "2025-11" and amount(book, "2025-11") == 300.0
+
+
+def test_taxes(two_flats):
+    taxes = [{"property": "lyulin", "amounts": {2026: 48.0}}, {"property": "ovcha_kupel", "amounts": {2026: 6.0}}]
+    book = ledger.build(two_flats, taxes=taxes, today=TODAY)
+    assert amount(book, "2026-01", "lyulin", "tax") == 4.0
+    assert amount(book, "2026-10", "ovcha_kupel", "tax") == 0.5  # на 12, макар сметките му да са от октомври
+    assert ledger.tax_amount(taxes[0], 2027) == (48.0, True)     # още не е въведен: последният известен
+    assert ledger.tax_amount({"amounts": {2026: 48.0, 2027: 51.0}}, 2027) == (51.0, False)
+    assert ledger.tax_amount({"amounts": {2026: 48.0, 2027: 0.0}}, 2027) == (0.0, False)
+
+
+def test_excel_only_fills_the_gaps(two_flats):
+    def old(month, service, value, prop="lyulin"):
+        return {"month": month, "property": prop, "service": service, "amount": value, "qty": None}
+    excel = pd.DataFrame([old("2025-12", "electricity", 30.0), old("2026-01", "electricity", 999.0),
+                          old("2025-12", "phone", 11.0, "common"), old("2026-05", "phone", 999.0, "common"),
+                          old("2025-12", "tax", 5.0, "common"), old("2026-05", "tax", 999.0, "common")])
+    book = ledger.build(two_flats, [plan("phone", "common", 10.0, since="2026-01")],
+                        taxes=[{"property": "lyulin", "amounts": {2026: 48.0}}], excel=excel, today=TODAY)
+    assert 999.0 not in book.rows["amount"].tolist()
+    assert amount(book, "2025-12") == 30.0 and amount(book, "2025-12", "common") == 16.0
+
+
+def test_year_over_year_splits_price_and_usage(store, load):
+    def power(number, year, kwh, rate):
+        return f.electrohold(number, D(year, 7, 4), D(year, 8, 3), issued=D(year, 8, 9), due=D(year, 8, 20),
+                             day=((kwh, rate),), night=((0, 0.05),))
+    load(power("0400000001", 2025, 100, 0.10), power("0400000002", 2026, 150, 0.12),
+         f.electrohold("0400000003", D(2026, 8, 4), D(2026, 9, 3), issued=D(2026, 9, 9), due=D(2026, 9, 20)))
+    book = ledger.build(store.documents(), today=TODAY)
+    (change,) = insights.year_over_year(book, mm.span("2025-10", "2026-09"))
+    assert change.months == ["2026-07"]  # август 2025 липсва, затова август 2026 не се сравнява
+    assert change.from_usage + change.from_price == pytest.approx(change.diff)
+    assert change.from_usage == pytest.approx(50 * 0.13 * 1.2) and change.from_price == pytest.approx(150 * 0.02 * 1.2)
+
+
+def test_upcoming_payments(store, load):
+    load(f.voda("0100000001", D(2026, 10, 16), D(2026, 11, 15), 8, issued=D(2026, 11, 26), due=D(2026, 12, 26),
+                old_balance=-8.67),
+         f.toplo("1600000001", D(2026, 11, 1), D(2026, 11, 30), due=D(2027, 1, 14)),
+         f.toplo("1600000002", D(2026, 10, 1), D(2026, 10, 31), due=D(2026, 12, 15)))
+    due = insights.upcoming(store.documents(), TODAY)
+    assert [d["number"] for d in due] == ["0100000001", "1600000001"]
+    assert due[0]["to_pay_eur"] == pytest.approx(8.13)  # тук старото салдо има значение
+    store.set_paid(due[0]["id"], True)
+    assert len(insights.upcoming(store.documents(), TODAY)) == 1
+
+
+def test_next_year_counts_the_new_flat_for_twelve_months(two_flats):
+    """Люлин има 11 месеца, Овча купел 2. Досегашното е 11 + 2, напред са 12 + 12."""
+    book = ledger.build(two_flats, today=TODAY)
+    one, other = amount(book, "2026-11"), amount(book, "2026-11", "ovcha_kupel")
+    assert insights.next_year(book) == pytest.approx(12 * (one + other))
+    assert insights.next_year(book, "ovcha_kupel") == pytest.approx(12 * other)
+    assert book.rows["amount"].sum() == pytest.approx(11 * one + 2 * other)
+
+
+def test_only_real_reports_enter_the_weather_comparison(store, load):
+    load(f.toplo("1600000001", D(2026, 11, 1), D(2026, 11, 30), heating=0.6, building=0.1, due=D(2027, 1, 14),
+                 degree_days=350),
+         forecast("2025-11", "1600000002", heating=0.6))
+    (month,) = insights.heating_months(store.documents(), "lyulin")
+    assert month.kwh == pytest.approx(700) and month.per_degree_day == pytest.approx(2.0)
+
+
+def test_small_late_invoice_does_not_hide_the_month(two_flats, store, load):
+    """Токът за декември е дошъл, водата (2 от общо 60 евро) още не е."""
+    load(f.electrohold("0400202612", D(2026, 12, 1), D(2026, 12, 31), issued=D(2027, 1, 10), due=D(2027, 1, 25)))
+    prices = [plan("entrance", "ovcha_kupel", 40.0, since="2026-10")]
+    book = ledger.build(store.documents(), prices, today=D(2027, 1, 12))
+    assert book.missing == {"2026-12": [("ovcha_kupel", "water")]}
+    assert book.last_complete() == "2026-12" and book.is_complete("2026-12", "ovcha_kupel")
+    assert not ledger.build(store.documents(), today=D(2027, 1, 12)).is_complete("2026-12", "ovcha_kupel")
+
+
+def test_credit_note_does_not_make_the_month_incomplete(store, load):
+    """Изравняване на водата в полза на клиента: месецът е отрицателен, но си има фактура."""
+    load(f.voda("0100000001", D(2026, 10, 16), D(2026, 11, 15), -4, issued=D(2026, 11, 26), due=D(2026, 12, 26)))
+    book = ledger.build(store.documents(), today=TODAY)
+    assert book.total("2026-11") < 0 and book.last_complete() == "2026-11"
+
+
+def test_filter_by_service(two_flats):
+    book = ledger.build(two_flats, [plan("phone", "common", 10.0)], today=TODAY)
+    phone = book.only(["phone"])
+    assert set(phone.rows["service"]) == {"phone"} and not phone.covered
+    assert insights.by_year(phone)["2026"]["11"] == 10.0
+
+
+def test_year_comparison_skips_months_without_all_bills(store, load):
+    """Парно има от 2025, ток чак от 2026: сборът за 2025 би бил привидно нисък."""
+    for year in (2025, 2026):
+        for m in (10, 11):
+            start, end = mm.bounds(f"{year}-{m}")
+            load(f.toplo(f"1600{year}{m}", start, end, due=end))
+            if year == 2026:
+                load(f.electrohold(f"0400{year}{m}", start, end, issued=end, due=end))
+    book = ledger.build(store.documents(), today=TODAY)
+    assert list(insights.by_year(book)) == ["2026"]
+    assert list(insights.by_year(book.only(["heating"]))) == ["2025", "2026"]

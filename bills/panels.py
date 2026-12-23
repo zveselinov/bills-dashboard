@@ -1,0 +1,138 @@
+"""Панели за повече от една страница: липсващи и очаквани фактури, един месец отблизо."""
+from __future__ import annotations
+
+from datetime import date
+from html import escape
+
+import streamlit as st
+
+from . import gaps, theme, ui
+from . import months as mm
+from .config import ARCHIVE_DIR, COMMON, DOC_TYPES, PROVIDERS, SERVICES
+from .ledger import Ledger
+from .pdf import ANNUAL, INVOICE
+from .ui import eur, num
+
+SOURCE = {"fixed": "редовна цена", "manual": "въведено на ръка", "excel": "от стария Excel",
+          "assumed": "по първата известна цена"}
+
+
+def missing_rows(items: list[gaps.Gap], where: str, limit: int = 6) -> None:
+    """Липсващите фактури с очакваната сума. Сумата може да се впише направо от реда."""
+    names = ui.store().properties()
+    t = theme.tokens()
+    runs = gaps.grouped(items)
+    for run in runs[:limit]:
+        g = run[0]
+        key = f"{where}_{g.service}_{g.property}_{g.month}"
+        period = mm.ranges([x.month for x in run])
+        row = ui.line(key)
+        row.html(f"{ui.key(t, g.service)}{escape(ui.pair_name(g.property, g.service, names))}, {period}<br>"
+                 f"<small class='b-muted'>{ui.estimate(run) or 'сумата не е ясна'}</small>", width="stretch")
+        with row.popover("Впиши", help="Впиши сумата, ако фактурата я няма"):
+            known = None not in [x.amount for x in run]
+            text = st.text_input("Сума с ДДС, €" if len(run) == 1 else f"Общо за {len(run)} месеца, с ДДС, €",
+                                 value=num(sum(x.amount for x in run)) if known else "", key=f"amount_{key}")
+            amount = ui.parse_amount(text)
+            if st.button("Запази", type="primary", disabled=not amount, key=f"save_{key}"):
+                _fill(run, amount)
+                st.toast(f"Записано: {eur(amount)}")
+                st.rerun()
+            st.caption("Ако после намериш фактурата, само я качи. Тя замества тази сума.")
+    if len(runs) > limit:
+        st.caption(f"и още {len(runs) - limit}, виж „Фактури“")
+
+
+def _fill(run: list[gaps.Gap], amount: float) -> None:
+    """Общата сума се дели по месеците както очакваните суми; стотинките от закръглянето са в последния."""
+    weights = [x.amount or 1.0 for x in run] if all(x.amount for x in run) else [1.0] * len(run)
+    parts = [round(amount * w / sum(weights), 2) for w in weights]
+    parts[-1] = round(amount - sum(parts[:-1]), 2)
+    label = "по показания" if all(x.by_meter for x in run) else "без фактура"
+    for x, part in zip(run, parts):
+        ui.store().add_expense(x.month, x.service, x.property, label, part)
+
+
+def when(e: gaps.Expected) -> str:
+    return f"{'след' if e.later else 'около'} {e.about:%d.%m}"
+
+
+def expected_table(items: list[gaps.Expected], today: date) -> None:
+    """Кога идва следващата фактура от всеки доставчик."""
+    names = ui.store().properties()
+    t = theme.tokens()
+    rows = []
+    for e in items:
+        text = when(e)
+        if e.late:
+            text = f'<b style="color:{t.heating}">закъснява</b>, чакахме я {text}'
+        elif e.about <= today and not e.later:
+            text = "би трябвало вече да е излязла"
+        rows.append([f"{ui.key(t, e.service)}{escape(ui.pair_name(e.property, e.service, names))}", text])
+    ui.html(ui.table(["Следваща фактура", ""], rows))
+
+
+def month_details(month: str, prop: str | None = None) -> None:
+    """Прозорец с всичко зад сумата за един месец: редовете, фактурите, какво липсва."""
+    st.dialog(mm.label(month, full=True).capitalize(), width="medium")(_month_details)(month, prop)
+
+
+def _month_details(month: str, prop: str | None) -> None:
+    book, names, t = ui.get_ledger(), ui.store().properties(), theme.tokens()
+    docs = {d["id"]: d for d in ui.documents()}
+    rows = book.select(prop, [month])
+    if prop:
+        st.caption(names[prop])
+    ui.html(ui.meter(rows["amount"].sum()) + f'<p class="b-lead">{_compared(book, month, prop)}</p>')
+
+    order = {s: i for i, s in enumerate(SERVICES)}
+    groups = sorted(rows.groupby(["property", "service"]), key=lambda g: (list(names).index(g[0][0]), order[g[0][1]]))
+    with st.container(gap=None):
+        for (p, service), part in groups:
+            mine = [docs[i] for i in dict.fromkeys(part["doc_id"].dropna().astype(int)) if i in docs]
+            name = ui.recurring_label(service, p, month) + ("" if prop or p == COMMON else f", {names[p]}")
+            line = ui.line(f"month_{p}_{service}")
+            line.html(f"{ui.key(t, service)}{escape(name)}<br>"
+                      f"<small class='b-muted'>{_origin(service, part, mine)}</small>", width="stretch")
+            for d in mine:
+                _pdf_button(line, d)
+            line.html(f"<div class='b-r'>{eur(part['amount'].sum())}</div>", width=80)
+    if missing := ui.missing_invoices(book, [month], prop):
+        st.markdown("**Липсва фактура**")
+        missing_rows(missing, "month")
+
+
+def _compared(book: Ledger, month: str, prop: str | None) -> str:
+    """„12,30 € повече от юли 2024 и 5,10 € по-малко от август 2023.“"""
+    if not book.is_complete(month, prop):
+        return "Месецът е непълен, затова не го сравнявам с други."
+    parts = []
+    for other in (mm.add(month, -1), mm.add(month, -12)):
+        if other in book.months and book.comparable(month, other, prop):
+            diff = book.total(month, prop) - book.total(other, prop)
+            parts.append(f"{eur(abs(diff))} {'повече' if diff >= 0 else 'по-малко'} от {mm.label(other, full=True)}")
+    return f"{' и '.join(parts)}." if parts else ""
+
+
+def _origin(service: str, part, docs: list[dict]) -> str:
+    """Откъде е сумата на реда: „изравнителна № 1 и такса от № 2“, „редовна цена“."""
+    if not docs:
+        if service == "tax":
+            year = part["month"].iloc[0][:4]
+            return "по последния известен данък" if "assumed" in set(part["source"]) else f"данък за {year}, на 12"
+        return ", ".join(SOURCE[s] for s in dict.fromkeys(part["source"]))
+    reconciled = any(d["doc_type"] == ANNUAL for d in docs)
+    texts = []
+    for d in sorted(docs, key=lambda d: d["doc_type"] != ANNUAL):
+        kind = "такса от" if reconciled and d["doc_type"] == INVOICE else DOC_TYPES[d["doc_type"]].lower()
+        share = d["doc_type"] == ANNUAL or len(mm.spread(d["period_start"], d["period_end"])) > 1
+        texts.append(f"{'част от ' if share else ''}{kind} № {d['number']}")
+    return ", ".join(texts)
+
+
+def _pdf_button(line, d: dict) -> None:
+    path = ARCHIVE_DIR / d["stored_path"]
+    if path.is_file():
+        line.download_button("", path.read_bytes(), file_name=f"{PROVIDERS[d['provider']][1]} {d['number']}.pdf",
+                             mime="application/pdf", icon=":material/picture_as_pdf:", type="tertiary", width=36,
+                             help=f"Изтегли № {d['number']}", on_click="ignore", key=f"pdf_{d['id']}")

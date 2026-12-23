@@ -1,0 +1,10 @@
+{
+  "recurring": [
+    {"service": "phone", "property": "Общи", "amount": 10.00, "per": "month", "valid_from": "2026-01"},
+    {"service": "internet", "property": "Люлин", "amount": 60.00, "per": "year", "speed_mbps": 100, "valid_from": "2026-01"},
+    {"service": "entrance", "property": "Люлин", "amount": 5.00, "per": "month", "valid_from": "2026-01"}
+  ],
+  "taxes": [
+    {"label": "Жилище", "reference": "номер на партидата", "property": "Люлин", "amounts": {"2026": 40.00}}
+  ]
+}
