@@ -1,0 +1,11 @@
+services:
+  bills-dashboard:
+    build: .
+    container_name: bills-dashboard
+    ports:
+      - "8501:8501"
+    volumes:
+      - /mnt/emmc:/app/data
+      - ./app.py:/app/app.py
+      - ./data_loader.py:/app/data_loader.py
+    restart: unless-stopped
