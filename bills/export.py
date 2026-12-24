@@ -3,12 +3,13 @@ from __future__ import annotations
 
 import io
 import zipfile
-from pathlib import Path
 
 import pandas as pd
 
-from .config import ARCHIVE_DIR, DOC_TYPES, PROVIDERS, SERVICES
+from . import contracts, library, phone
+from .config import DOC_TYPES, PROVIDERS, SERVICES
 from .ledger import Ledger
+from .store import Store
 
 SOURCES = {"pdf": "фактура", "manual": "ръчно", "fixed": "постоянен разход", "excel": "Excel архив", "assumed": "прието"}
 
@@ -30,7 +31,24 @@ def documents_frame(docs: list[dict], names: dict[str, str]) -> pd.DataFrame:
     } for d in docs])
 
 
-def to_excel(book: Ledger, docs: list[dict], names: dict[str, str]) -> bytes:
+def phone_frame(store: Store) -> pd.DataFrame:
+    """Всичко въведено за телефона, и за месеците, които още не са в таблото."""
+    agreements = store.contracts()
+    return pd.DataFrame([{
+        "Месец": month, "Платено, €": amount, "По договор, €": phone.usual(store.recurring(), month),
+        "Оператор": contracts.operator_in(agreements, *phone.PHONE, month),
+    } for month, amount in phone.entered(store.overrides()).items()],
+        columns=["Месец", "Платено, €", "По договор, €", "Оператор"])
+
+
+def contracts_frame(store: Store, names: dict[str, str]) -> pd.DataFrame:
+    return pd.DataFrame([{
+        "Услуга": SERVICES[c["service"]], "Апартамент": names[c["property"]], "Оператор": c["operator"],
+        "Подписан": c["signed"], "Изтича": c["expires"], "Бележка": c["note"],
+    } for c in store.contracts()], columns=["Услуга", "Апартамент", "Оператор", "Подписан", "Изтича", "Бележка"])
+
+
+def to_excel(book: Ledger, docs: list[dict], names: dict[str, str], store: Store) -> bytes:
     rows = ledger_frame(book, names)
     wide = rows.pivot_table(index="Месец", columns=["Апартамент", "Услуга"], values="Сума, €", aggfunc="sum")
     wide.columns = [f"{service}, {prop}" for prop, service in wide.columns]
@@ -38,7 +56,9 @@ def to_excel(book: Ledger, docs: list[dict], names: dict[str, str]) -> bytes:
     buffer = io.BytesIO()
     with pd.ExcelWriter(buffer, engine="openpyxl") as xlsx:
         for sheet, frame, index in (("По месеци", wide, True), ("Всички редове", rows, False),
-                                    ("Фактури", documents_frame(docs, names), False)):
+                                    ("Фактури", documents_frame(docs, names), False),
+                                    ("Телефон", phone_frame(store), False),
+                                    ("Договори", contracts_frame(store, names), False)):
             frame.to_excel(xlsx, sheet_name=sheet, index=index)
             ws = xlsx.sheets[sheet]
             ws.freeze_panes = "B2"
@@ -48,9 +68,10 @@ def to_excel(book: Ledger, docs: list[dict], names: dict[str, str]) -> bytes:
     return buffer.getvalue()
 
 
-def archive_zip(archive: Path = ARCHIVE_DIR) -> bytes:
+def archive_zip(docs: list[dict]) -> bytes:
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w", zipfile.ZIP_STORED) as z:  # PDF-ите вече са компресирани
-        for path in sorted(archive.rglob("*.pdf")):
-            z.write(path, path.relative_to(archive).as_posix())
+        for d in docs:
+            if path := library.locate(d):
+                z.write(path, d["stored_path"])
     return buffer.getvalue()

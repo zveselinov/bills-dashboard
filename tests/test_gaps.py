@@ -126,14 +126,12 @@ def test_expected_invoices(store, load):
     assert coming(store, D(2027, 12, 1)) == []                       # закрита партида не напомня вечно
 
 
-def test_invoices_read_by_an_older_parser_are_refreshed_once(store, load, tmp_path):
+def test_invoices_read_by_an_older_parser_are_refreshed_once(store, load, folder):
     load(power(1, D(2026, 7, 4), D(2026, 8, 3), 100, 40, (12900, 990)))
-    doc = store.documents()[0]
     with store._db() as db:  # както я е записала предишната версия
         db.execute("UPDATE documents SET details = json_remove(details, '$.readings', '$.version')")
-    archive = tmp_path / "invoices"
-    old = ingest.outdated(store, archive)
-    assert old == [archive / doc["stored_path"]]
-    ingest.rescan_archive(store, archive=archive, files=old)
+    old = ingest.outdated(store, folder)
+    assert [d["number"] for d in old] == ["0400000001"]
+    ingest.read_again(store, docs=old, root=folder)
     assert store.documents()[0]["details"]["readings"] == {"day": [12900, 13000], "night": [990, 1030]}
-    assert ingest.outdated(store, archive) == []
+    assert ingest.outdated(store, folder) == []

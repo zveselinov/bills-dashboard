@@ -13,7 +13,12 @@ def parse_text(text: str) -> Bill:
         raise ParseError("PDF-ът няма текстов слой (сканиран е)")
     for parser in PARSERS:
         if parser.matches(text):
-            bill = parser.parse(text)
+            try:
+                bill = parser.parse(text)
+            except ParseError:
+                raise
+            except Exception as exc:  # непредвиден формат: един файл не бива да спира останалите
+                raise ParseError(f"непознат формат ({type(exc).__name__})") from exc
             bill.details["version"] = VERSIONS[parser.PROVIDER]
             return bill
     raise ParseError("непознат доставчик")

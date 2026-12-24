@@ -17,7 +17,7 @@ from datetime import date
 import pandas as pd
 
 from . import months as mm
-from .config import COMMON, METERED, PROVIDERS
+from .config import COMMON, METERED, PROVIDERS, SERVICES
 from .pdf import ANNUAL
 from .store import to_eur
 
@@ -37,13 +37,14 @@ class Ledger:
     missing: dict[str, list[Pair]] = field(default_factory=dict)  # месец -> фактури, които липсват
     starts: dict[str, str] = field(default_factory=dict)          # апартамент -> първи месец с данни
     typical: dict[Pair, float] = field(default_factory=dict)      # обичайна месечна сума на всяка сметка
+    services: frozenset[str] = frozenset(SERVICES)                # видовете разходи в нея, виж only()
     unassigned: list[dict] = field(default_factory=list)          # документи без избран апартамент
     replaced: list[dict] = field(default_factory=list)            # ръчни суми, за които вече има фактура
 
     def only(self, services: Collection[str]) -> Ledger:
         """Същата книга, но само с избраните видове разходи."""
         return replace(
-            self, rows=self.rows[self.rows["service"].isin(services)],
+            self, services=frozenset(services), rows=self.rows[self.rows["service"].isin(services)],
             covered={pair: ms for pair, ms in self.covered.items() if pair[1] in services},
             missing={m: left for m, pairs in self.missing.items() if (left := [p for p in pairs if p[1] in services])})
 
@@ -114,7 +115,7 @@ def build(docs: list[dict], recurring: list[dict] = (), overrides: dict | None =
     excel_rows = [] if excel is None or excel.empty else excel.to_dict("records")
 
     metered = {r["month"] for r in rows} | {r["month"] for r in excel_rows if r["service"] in METERED}
-    fixed_from = [r["valid_from"] for r in recurring]
+    fixed_from = [*(r["valid_from"] for r in recurring), *(month for *_, month in overrides or {})]
     one_off = {e["month"] for e in expenses}
     first = min(metered | one_off | {r["month"] for r in excel_rows}, default=min(fixed_from, default=mm.of(today)))
     last = max({max(metered, default=mm.of(today))} | one_off)
@@ -261,14 +262,17 @@ def group_recurring(recurring: list[dict]) -> dict[Pair, list[dict]]:
 
 def _recurring(recurring: list[dict], overrides: dict, horizon: list[str], starts: dict[str, str]) -> list[dict]:
     rows = []
-    for (prop, service), tariffs in group_recurring(recurring).items():
-        since = first = min(t["valid_from"] for t in tariffs)
-        if next(t for t in tariffs if t["valid_from"] == first).get("backfill", True):
+    groups = group_recurring(recurring)
+    for service, prop, _ in overrides:  # платено, без да има въведена цена
+        groups.setdefault((prop, service), [])
+    for (prop, service), tariffs in groups.items():
+        since = first = min((t["valid_from"] for t in tariffs), default=None)
+        if tariffs and next(t for t in tariffs if t["valid_from"] == first).get("backfill", True):
             since = min(first, starts[prop])
         for month in horizon:
             if (service, prop, month) in overrides:
                 amount, source = overrides[(service, prop, month)], "manual"
-            elif month >= since:
+            elif since and month >= since:
                 tariff, assumed = tariff_for(tariffs, month)
                 amount, source = monthly_amount(tariff), "assumed" if assumed else "fixed"
             else:

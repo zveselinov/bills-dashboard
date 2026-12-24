@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Iterable
 from datetime import date
 from pathlib import Path
 
@@ -13,7 +14,8 @@ import numpy as np
 import pandas as pd
 from openpyxl import load_workbook
 
-from .config import COMMON, EXCEL_DIR
+from . import library
+from .config import COMMON, EXCEL_DIRS
 from .store import to_eur
 
 FIRST_YEAR = 2020
@@ -24,22 +26,20 @@ def valid_year(year: int | None) -> bool:
     return year is not None and FIRST_YEAR <= year <= date.today().year + 1
 
 
-def excel_files(directory: Path = EXCEL_DIR) -> list[Path]:
-    if not directory.is_dir():
-        return []
-    return sorted(p for p in directory.iterdir()
-                  if p.suffix.lower() in (".xlsx", ".xlsm") and not p.name.startswith("~$"))
+def excel_files(folders: Iterable[Path] = EXCEL_DIRS) -> list[Path]:
+    return sorted((p for folder in folders if library.answers(folder) and folder.is_dir() for p in folder.iterdir()
+                   if p.suffix.lower() in (".xlsx", ".xlsm") and not p.name.startswith("~$")), key=lambda p: p.name)
 
 
-def fingerprint(directory: Path = EXCEL_DIR) -> tuple:
+def fingerprint(folders: Iterable[Path] = EXCEL_DIRS) -> tuple:
     """Ключ за кеша: сменя се, когато някой файл се смени."""
-    return tuple((p.name, p.stat().st_mtime_ns, p.stat().st_size) for p in excel_files(directory))
+    return tuple((str(p), p.stat().st_mtime_ns, p.stat().st_size) for p in excel_files(folders))
 
 
-def load(directory: Path = EXCEL_DIR) -> tuple[pd.DataFrame, list[str]]:
+def load(folders: Iterable[Path] = EXCEL_DIRS) -> tuple[pd.DataFrame, list[str]]:
     """Връща (редове, проблеми). Повреден файл не спира останалите."""
     records, problems = [], []
-    for path in excel_files(directory):
+    for path in excel_files(folders):
         year = _year_in(path.name)
         try:
             wb = load_workbook(path, data_only=True)

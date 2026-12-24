@@ -2,13 +2,17 @@
 from __future__ import annotations
 
 import json
+import os
 import re
+import shutil
 import sqlite3
+import tempfile
+from collections.abc import Iterable
 from contextlib import contextmanager
 from datetime import date, datetime
 from pathlib import Path
 
-from .config import BACKUP_DIR, BGN_PER_EUR, COMMON, DB_PATH, DEFAULT_PROPERTIES
+from .config import BGN_PER_EUR, COMMON, DB_PATH, DEFAULT_PROPERTIES
 from .pdf import Bill
 
 SCHEMA = """
@@ -90,6 +94,24 @@ CREATE TABLE IF NOT EXISTS expenses (
     label TEXT NOT NULL DEFAULT '',
     amount REAL NOT NULL
 );
+-- с кого е договорът и докога; новият договор е нов ред, старите остават за история
+CREATE TABLE IF NOT EXISTS contracts (
+    id INTEGER PRIMARY KEY,
+    service TEXT NOT NULL,
+    property TEXT NOT NULL REFERENCES properties(key),
+    operator TEXT NOT NULL,
+    signed TEXT,   -- NULL: не е въведено
+    expires TEXT,  -- NULL: без крайна дата
+    note TEXT NOT NULL DEFAULT ''
+);
+-- какво вече е прочетено от папката с фактурите; друг отпечатък (stamp) значи нов прочит
+CREATE TABLE IF NOT EXISTS files (
+    path TEXT PRIMARY KEY,
+    stamp TEXT NOT NULL,
+    status TEXT NOT NULL,             -- known, duplicate, error
+    doc TEXT NOT NULL DEFAULT '',     -- доставчик/номер на фактурата в него
+    message TEXT NOT NULL DEFAULT ''
+);
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 """
 
@@ -104,6 +126,14 @@ def to_eur(amount: float, currency: str) -> float:
 
 def words(address: str) -> set[str]:
     return {w for w in re.findall(r"[А-ЯA-Z]{4,}", address.upper()) if w not in NOISE}
+
+
+def _decoded(row: dict) -> dict:
+    row["details"], row["warnings"] = json.loads(row["details"]), json.loads(row["warnings"])
+    for f in DATE_FIELDS:
+        row[f] = date.fromisoformat(row[f]) if row[f] else None
+    row["total_eur"] = to_eur(row["total"], row["currency"])
+    return row
 
 
 class Store:
@@ -191,11 +221,11 @@ class Store:
 
     def find_document(self, provider: str, number: str) -> dict | None:
         rows = self._all("SELECT * FROM documents WHERE provider = ? AND number = ?", (provider, number))
-        return rows[0] if rows else None
+        return _decoded(rows[0]) if rows else None
 
     def find_hash(self, sha256: str) -> dict | None:
         rows = self._all("SELECT * FROM documents WHERE sha256 = ?", (sha256,))
-        return rows[0] if rows else None
+        return _decoded(rows[0]) if rows else None
 
     def save_document(self, bill: Bill, filename: str, stored_path: str, sha256: str) -> int:
         guess = self._guess_property(bill.address)
@@ -223,12 +253,12 @@ class Store:
         rows = self._all(
             "SELECT d.*, a.property, a.address FROM documents d JOIN accounts a USING (provider, account) "
             "ORDER BY d.period_end DESC, d.issue_date DESC, d.id DESC")
-        for r in rows:
-            r["details"], r["warnings"] = json.loads(r["details"]), json.loads(r["warnings"])
-            for f in DATE_FIELDS:
-                r[f] = date.fromisoformat(r[f]) if r[f] else None
-            r["total_eur"] = to_eur(r["total"], r["currency"])
-        return rows
+        return [_decoded(r) for r in rows]
+
+    def move_document(self, doc_id: int, stored_path: str) -> None:
+        """PDF-ът вече е на друго място в папката. Празно: файлът го няма, данните от него остават."""
+        with self._db() as db:
+            db.execute("UPDATE documents SET stored_path = ? WHERE id = ?", (stored_path, doc_id))
 
     def delete_document(self, doc_id: int) -> None:
         with self._db() as db:
@@ -239,6 +269,44 @@ class Store:
     def set_paid(self, doc_id: int, paid: bool) -> None:
         with self._db() as db:
             db.execute("UPDATE documents SET paid = ? WHERE id = ?", (int(paid), doc_id))
+
+    # ---------- файлове в папката с фактурите ----------
+
+    def files(self) -> dict[str, dict]:
+        """път -> {stamp, status, doc, message}"""
+        return {r["path"]: r for r in self._all("SELECT * FROM files ORDER BY path")}
+
+    def set_files(self, rows: list[tuple[str, str, str, str, str]], gone: Iterable[str] = ()) -> None:
+        """rows: (път, отпечатък, статус, доставчик/номер, съобщение); gone: файлове, които вече ги няма."""
+        with self._db() as db:
+            db.executemany("DELETE FROM files WHERE path = ?", [(p,) for p in gone])
+            db.executemany("INSERT OR REPLACE INTO files VALUES (?, ?, ?, ?, ?)", rows)
+
+    # ---------- договори ----------
+
+    def contracts(self) -> list[dict]:
+        rows = self._all("SELECT * FROM contracts ORDER BY service, property, signed IS NOT NULL, signed, id")
+        for r in rows:
+            for f in ("signed", "expires"):
+                r[f] = date.fromisoformat(r[f]) if r[f] else None
+        return rows
+
+    def save_contract(self, service: str, prop: str, operator: str, signed: date | None = None,
+                      expires: date | None = None, note: str = "", contract_id: int | None = None) -> None:
+        """Без contract_id добавя нов договор, иначе поправя съществуващия."""
+        values = (service, prop, operator.strip(), signed and signed.isoformat(), expires and expires.isoformat(),
+                  note.strip())
+        with self._db() as db:
+            if contract_id is None:
+                db.execute("INSERT INTO contracts (service, property, operator, signed, expires, note) "
+                           "VALUES (?, ?, ?, ?, ?, ?)", values)
+            else:
+                db.execute("UPDATE contracts SET service = ?, property = ?, operator = ?, signed = ?, expires = ?, "
+                           "note = ? WHERE id = ?", (*values, contract_id))
+
+    def delete_contract(self, contract_id: int) -> None:
+        with self._db() as db:
+            db.execute("DELETE FROM contracts WHERE id = ?", (contract_id,))
 
     # ---------- постоянни разходи ----------
 
@@ -331,18 +399,24 @@ class Store:
         self.set_meta("seeded", datetime.now().isoformat(timespec="seconds"))
         return True
 
-    def backup(self, directory: Path = BACKUP_DIR, keep: int = 14) -> Path | None:
-        """Едно копие на ден, пазят се последните `keep`."""
+    def backup(self, directory: Path, keep: int = 14) -> Path | None:
+        """Едно копие на ден. Пазят се последните `keep` и първото за всеки месец: ръчно въведеното няма друг източник."""
         directory.mkdir(parents=True, exist_ok=True)
         target = directory / f"bills-{date.today().isoformat()}.db"
         if target.exists():
             return None
-        with self._db() as db:
-            copy = sqlite3.connect(target)
+        with tempfile.TemporaryDirectory(dir=self.path.parent) as local:  # SQLite не обича мрежови дискове
+            copy = sqlite3.connect(Path(local) / "copy.db")
             try:
-                db.backup(copy)
+                with self._db() as db:
+                    db.backup(copy)
             finally:
                 copy.close()
-        for old in sorted(directory.glob("bills-*.db"))[:-keep]:
-            old.unlink()
+            shutil.copyfile(Path(local) / "copy.db", target.with_suffix(".tmp"))
+        os.replace(target.with_suffix(".tmp"), target)
+        copies = sorted(directory.glob("bills-????-??-??.db"))
+        first = {p.stem[:13]: p for p in reversed(copies)}  # „bills-2026-12“ -> най-старото копие от месеца
+        for old in copies[:-keep]:
+            if old != first[old.stem[:13]]:
+                old.unlink()
         return target

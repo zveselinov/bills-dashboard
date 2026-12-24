@@ -1,21 +1,23 @@
 """Всяка страница се отваря: с празна база, само с постоянни разходи и с фактури."""
+import io
 import json
+import os
 import shutil
-from datetime import date
+import time
+from datetime import date, timedelta
 from pathlib import Path
 
 import factory as f
 import pytest
-import streamlit as st
 from streamlit.testing.v1 import AppTest
 
-from bills import config, ingest
+from bills import config, ingest, library, ui
 from bills import months as mm
-from bills.pdf import parse_text
 from bills.store import Store
 
 APP = str(Path(__file__).resolve().parent.parent / "app.py")
-PAGES = ("views/overview.py", "views/apartments.py", "views/usage.py", "views/invoices.py", "views/fixed.py")
+PAGES = ("views/overview.py", "views/apartments.py", "views/usage.py", "views/invoices.py", "views/phone.py",
+         "views/fixed.py")
 SEED = {
     "recurring": [
         {"service": "phone", "amount": 10.0, "per": "month", "valid_from": "2026-01"},
@@ -27,14 +29,7 @@ SEED = {
 }
 
 
-@pytest.fixture(autouse=True)
-def home():
-    """Чиста папка с данни и празен кеш за всеки тест."""
-    shutil.rmtree(config.HOME_DIR, ignore_errors=True)
-    config.HOME_DIR.mkdir(parents=True)
-    st.cache_data.clear()
-    st.cache_resource.clear()
-    return config.HOME_DIR
+pytestmark = pytest.mark.usefixtures("home")
 
 
 @pytest.fixture
@@ -43,8 +38,7 @@ def seeded(home):
 
 
 @pytest.fixture
-def with_invoices(seeded, monkeypatch):
-    monkeypatch.setattr(ingest, "parse_pdf", lambda data: parse_text(data.decode()))
+def with_invoices(seeded, as_text):
     texts = []
     for i, m in enumerate(mm.span("2025-06", "2026-11"), 10):
         start, end = mm.bounds(m)
@@ -140,3 +134,142 @@ def test_paid_invoice_leaves_the_list(with_invoices):
     paid[0].click().run()
     assert not app.exception
     assert len([b for b in app.button if str(b.key).startswith("paid_")]) == len(paid) - 1
+
+
+# ---------- папката с фактурите ----------
+
+def drop(name: str, text: str, folder: Path = config.INVOICES_DIR) -> None:
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / name).write_text(text)
+    os.utime(folder / name, (time.time() - 60,) * 2)
+
+
+NEXT_WATER = f.voda("0100000099", date(2026, 12, 1), date(2026, 12, 31), 7, issued=date(2026, 12, 31), due=date(2027, 1, 20))
+
+
+def test_file_dropped_in_the_folder_is_read_when_the_app_opens(with_invoices):
+    drop("invoice.pdf", NEXT_WATER)
+    drop("гаранция.pdf", "не е сметка " * 40)
+    app = open_page("views/invoices.py")
+    assert any("1 нова, 1 не се прочете" in m.value for m in app.markdown)
+    assert Store().find_document("sofiyska_voda", "0100000099")["stored_path"] == "Вода/2026/2026-12-31_0100000099.pdf"
+    assert any("гаранция.pdf" in h.proto.body for h in app.get("html"))
+    assert list((config.INVOICES_DIR / config.BACKUP).glob("bills-*.db"))  # копието на базата е на другия диск
+
+
+def test_invoices_from_the_previous_version_are_moved(with_invoices):
+    home = config.OLD_ARCHIVE_DIR
+    for doc in Store().documents():  # както ги е държала v3
+        old = home / doc["provider"] / f"{doc['number']}.pdf"
+        old.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(library.locate(doc), old)
+        Store().move_document(doc["id"], old.relative_to(home).as_posix())
+    drop("нова.pdf", NEXT_WATER, config.OLD_INBOX_DIR)
+    open_page(PAGES[0])
+    docs = Store().documents()
+    assert not home.exists() and not config.OLD_INBOX_DIR.exists()
+    assert all(d["stored_path"].split("/")[0] in ("Ток", "Вода", "Топлофикация") and library.locate(d) for d in docs)
+    assert "0100000099" in [d["number"] for d in docs]
+
+
+def test_app_works_when_the_folder_is_read_only(with_invoices, monkeypatch):
+    drop("стара.pdf", NEXT_WATER, config.OLD_ARCHIVE_DIR / "electrohold")
+    monkeypatch.setattr(library, "problem", lambda *_: "Permission denied")
+    app = open_page(PAGES[0])
+    assert any("не може да пише" in e.value and "Permission denied" in e.value for e in app.error)
+    assert app.title[0].value == "Ноември 2026" and list(config.OLD_BACKUP_DIR.glob("bills-*.db"))
+
+
+@pytest.fixture
+def silent_share(monkeypatch):
+    """Сървърът с папката е изключен: всяко докосване до нея би увиснало, затова тук е грешка."""
+    def guarded(real):
+        def call(path, *args, **kwargs):
+            if isinstance(path, str | os.PathLike) and Path(path).is_relative_to(config.INVOICES_DIR):
+                raise AssertionError(f"докосва дяла: {path}")
+            return real(path, *args, **kwargs)
+        return call
+
+    monkeypatch.setattr(library, "answers", lambda root=config.INVOICES_DIR: root != config.INVOICES_DIR)
+    for name in ("stat", "scandir", "listdir", "open", "mkdir", "statvfs", "chmod", "chown", "utime", "unlink", "replace"):
+        monkeypatch.setattr(os, name, guarded(getattr(os, name)))
+    monkeypatch.setattr(io, "open", guarded(io.open))
+
+
+@pytest.mark.parametrize("page", PAGES)
+def test_app_works_while_the_server_with_the_folder_is_off(with_invoices, silent_share, page):
+    app = open_page(page)
+    assert any("не отговаря" in e.value for e in app.error)
+    if page == PAGES[0]:
+        assert app.title[0].value == "Ноември 2026"
+
+
+def test_details_and_upload_while_the_server_is_off(with_invoices, silent_share):
+    """Прозорецът на месеца се отваря без PDF-ите, а качената фактура чака до базата."""
+    app = AppTest.from_file(APP, default_timeout=30)
+    app.session_state["month_monthly"] = "2026-11"
+    app.run()
+    assert not app.exception, app.exception[0].message
+    ingest.ingest_many(Store(), [("нова.pdf", NEXT_WATER.encode())], root=ui.upload_folder())
+    assert (config.OLD_ARCHIVE_DIR / "Вода/2026/2026-12-31_0100000099.pdf").is_file()
+
+
+def test_disk_that_is_not_mounted_is_reported(with_invoices):
+    shutil.rmtree(config.INVOICES_DIR)
+    app = open_page(PAGES[0])
+    assert any("не се чете" in e.value for e in app.error) and app.title[0].value == "Ноември 2026"
+    config.INVOICES_DIR.mkdir()  # празна папка вместо диска
+    app = open_page(PAGES[0])
+    assert any("Закачен ли е дискът?" in e.value for e in app.error)
+
+
+# ---------- телефон ----------
+
+def test_phone_month_is_written_from_the_phone_page(with_invoices):
+    app = open_page("views/phone.py")
+    month = mm.of(date.today())
+    app.text_input(key=f"phone_paid_{month}_0").set_value("15,30").run()
+    app.button(key="phone_save").click().run()
+    assert not app.exception and Store().overrides() == {("phone", "common", month): 15.3}
+    app.selectbox(key="phone_month_1").set_value("2025-11").run()
+    app.text_input(key="phone_paid_2025-11_1").set_value("22 лв").run()
+    app.button(key="phone_save").click().run()
+    assert Store().overrides()[("phone", "common", "2025-11")] == 11.25
+
+
+def test_phone_month_is_written_from_the_dashboard(with_invoices):
+    app = open_page(PAGES[0])
+    month = mm.of(date.today())
+    assert app.text_input(key=f"phone_amount_{month}").value == "10,00"
+    app.button(key=f"phone_save_{month}").click().run()  # по договор: един клик
+    assert not app.exception and Store().overrides() == {("phone", "common", month): 10.0}
+    assert not [b for b in app.button if str(b.key).startswith("phone_save_")]
+
+
+def test_contract_that_ends_soon_is_on_the_dashboard(with_invoices):
+    today = date.today()
+    Store().save_contract("phone", "common", "Yettel", today - timedelta(days=700), today + timedelta(days=20))
+    Store().save_contract("internet", "lyulin", "Vivacom", None, today + timedelta(days=200))
+    app = open_page(PAGES[0])
+    (warning,) = [w.value for w in app.warning if "договорът" in w.value]
+    assert "Телефон, Yettel" in warning and "още 20 дни" in warning
+    tables = " ".join(h.proto.body for h in app.get("html"))
+    assert "Интернет Люлин, Vivacom" in tables
+    app = open_page("views/phone.py")
+    assert any("Нов договор" in w.value for w in app.warning)
+
+
+def test_new_contract_from_the_window(with_invoices):
+    today = date.today()
+    app = open_page("views/phone.py")
+    next(b for b in app.button if b.label == "Въведи договора").click().run()
+    app.selectbox(key="operator_phone_common_new").set_value("Yettel").run()
+    app.date_input(key="signed_phone_common_new").set_value(today).run()
+    app.button(key="term_24_phone_common_new").click().run()
+    app.text_input(key="fee_phone_common_new").set_value("12,50").run()
+    app.button(key="save_phone_common_new").click().run()
+    assert not app.exception
+    (contract,) = Store().contracts()
+    assert (contract["operator"], contract["signed"], contract["expires"]) == ("Yettel", today, mm.later(today, 24))
+    prices = [(r["amount"], r["valid_from"]) for r in Store().recurring() if r["service"] == "phone"]
+    assert prices == [(10.0, "2026-01"), (12.5, mm.of(today))]

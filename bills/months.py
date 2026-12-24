@@ -22,6 +22,12 @@ def add(month: str, n: int) -> str:
     return f"{i // 12}-{i % 12 + 1:02d}"
 
 
+def later(day: date, months: int) -> date:
+    """Същата дата след толкова месеца; 31.01 + 1 = 28.02."""
+    month = add(of(day), months)
+    return bounds(month)[0].replace(day=min(day.day, days_in(month)))
+
+
 def span(first: str, last: str) -> list[str]:
     out, m = [], first
     while m <= last:

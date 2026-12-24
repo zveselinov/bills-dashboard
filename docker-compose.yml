@@ -4,7 +4,17 @@ services:
     container_name: bills-dashboard
     ports:
       - "8501:8501"
+    environment:
+      INVOICES_DIR: ${INVOICES_DIR:-/mnt/documents/Utility_bills}
     volumes:
-      # Старите .xlsx стоят тук; базата и PDF-ите са в /mnt/emmc/bills
+      # Базата (bills/bills.db) и старите .xlsx
       - /mnt/emmc:/app/data
+      # Фактурите, може и на мрежов дял. Пътят вътре е същият, за да показва апът истинското място на сървъра.
+      # Ако папката я няма (дялът не е закачен), контейнерът не тръгва, вместо да пише на грешно място.
+      # Друга папка: INVOICES_DIR=... в .env до този файл.
+      - type: bind
+        source: ${INVOICES_DIR:-/mnt/documents/Utility_bills}
+        target: ${INVOICES_DIR:-/mnt/documents/Utility_bills}
+        bind:
+          create_host_path: false
     restart: unless-stopped

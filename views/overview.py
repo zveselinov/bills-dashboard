@@ -15,7 +15,8 @@ if book.rows.empty:
     ui.empty_state()
     st.stop()
 
-names, today = ui.store().properties(), date.today()
+store, today = ui.store(), date.today()
+names = store.properties()
 prop, months, book = ui.filters(book, services=True)
 rows = book.select(prop, months)
 if rows.empty:
@@ -76,10 +77,12 @@ tiles += [
     ("Общо за периода", eur(rows["amount"].sum(), 0), f"{mm.label(months[0])} – {mm.label(months[-1])}"),
     ("Средно на месец", eur(average, 0), basis),
 ]
-ahead = insights.next_year(book, prop)
-if months == mm.span(mm.add(book.months[-1], -11), book.months[-1]) and abs(ahead / rows["amount"].sum() - 1) > 0.02:
-    tiles.append(("За година напред", eur(ahead, 0), "ако е както досега"))
+ahead = insights.next_year(book, store.recurring(), store.taxes(), prop)
+last_12 = months == mm.span(mm.add(book.months[-1], -11), book.months[-1])
+if ahead and last_12 and abs(ahead / rows["amount"].sum() - 1) > 0.02:
+    tiles.append(("За година напред", eur(ahead, 0), "със същото потребление"))
 ui.html(ui.stats(tiles))
+panels.contract_warnings(today)
 ui.notices(book, months, prop)
 
 # ---------- графиката ----------
@@ -126,15 +129,22 @@ with right.card("Предстоящи плащания"):
         st.caption("Няма фактури с предстоящ срок.")
     else:
         st.write(f"**{eur(sum(d['to_pay_eur'] for d in due))}** по {ui.count(len(due), 'фактура', 'фактури')}")
-        with st.container(gap=None):
-            for d in due:
-                row = ui.line(f"due_{d['id']}")
-                row.html(f"<span class='b-muted'>до {d['due_date']:%d.%m}</span>", width=68)
-                row.html(ui.pair_name(d["property"], d["service"], names, prop), width="stretch")
-                row.html(f"<div class='b-r b-strong'>{eur(d['to_pay_eur'])}</div>", width="content")
-                if row.button("", key=f"paid_{d['id']}", icon=":material/check:", type="tertiary", help="Платена е"):
-                    ui.store().set_paid(d["id"], True)
-                    st.rerun()
+    with st.container(gap=None):
+        for d in due:
+            row = ui.line(f"due_{d['id']}")
+            row.html(f"<span class='b-muted'>до {d['due_date']:%d.%m}</span>", width=68)
+            name = ui.pair_name(d["property"], d["service"], names, prop)
+            if offer := d["discount"]:
+                name += (f"<br><small class='b-muted'>до {offer.until:%d.%m} е с {offer.percent}% отстъпка, "
+                         f"{eur(offer.amount)} по-малко</small>")
+            row.html(name, width="stretch")
+            row.html(f"<div class='b-r b-strong'>{eur(d['to_pay_eur'])}</div>", width="content")
+            if row.button("", key=f"paid_{d['id']}", icon=":material/check:", type="tertiary", help="Платена е"):
+                store.set_paid(d["id"], True)
+                st.rerun()
+        if prop in (None, COMMON) and "phone" in book.services:
+            panels.phone_line(today)
+    panels.contract_lines(today, prop)
 
 # ---------- спрямо миналата година ----------
 

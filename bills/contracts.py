@@ -1,0 +1,93 @@
+"""Договори с оператори: с кого са, докога са и кога да напомнят."""
+from __future__ import annotations
+
+from datetime import date, timedelta
+
+from . import months as mm
+
+OPERATORS = ("A1", "Yettel", "Vivacom")
+REMIND_DAYS = 60       # толкова преди края таблото започва да напомня
+ALARM_DAYS = (30, 7)   # напомнянията във файла за календара
+
+
+def history(contracts: list[dict], service: str, prop: str) -> list[dict]:
+    """Договорите за една услуга, най-старият е първи."""
+    mine = [c for c in contracts if (c["service"], c["property"]) == (service, prop)]
+    return sorted(mine, key=lambda c: (c["signed"] or date.min, c["id"]))
+
+
+def current(contracts: list[dict], service: str, prop: str, today: date) -> dict | None:
+    """Последният, който вече е започнал. Изтекъл договор остава текущ, докато не се въведе нов."""
+    mine = history(contracts, service, prop)
+    started = [c for c in mine if c["signed"] is None or c["signed"] <= today]
+    return started[-1] if started else (mine[0] if mine else None)
+
+
+def following(contracts: list[dict], contract: dict) -> dict | None:
+    """Вече въведеният следващ договор за същата услуга: подновен предварително, няма за какво да се напомня."""
+    mine = history(contracts, contract["service"], contract["property"])
+    return next(iter(mine[mine.index(contract) + 1:]), None)
+
+
+def operator_in(contracts: list[dict], service: str, prop: str, month: str) -> str:
+    """С кого е бил договорът през месеца. Без дата на подписване за минали месеци не се знае."""
+    last_day = mm.bounds(month)[1]
+    signed = [c for c in history(contracts, service, prop) if c["signed"] and c["signed"] <= last_day]
+    return signed[-1]["operator"] if signed else ""
+
+
+def ending(contracts: list[dict], today: date) -> list[dict]:
+    """Действащите договори с крайна дата, първо този, който изтича най-скоро."""
+    pairs = dict.fromkeys((c["service"], c["property"]) for c in contracts)
+    now = [current(contracts, *pair, today) for pair in pairs]
+    return sorted((c for c in now if c["expires"]), key=lambda c: c["expires"])
+
+
+def is_urgent(contracts: list[dict], contract: dict, today: date) -> bool:
+    """Изтича скоро или вече е изтекъл, а нов няма."""
+    return (contract["expires"] is not None and (contract["expires"] - today).days <= REMIND_DAYS
+            and following(contracts, contract) is None)
+
+
+def whole_months(start: date, end: date) -> int:
+    return (end.year - start.year) * 12 + end.month - start.month - (end.day < start.day)
+
+
+def left(expires: date, today: date) -> str:
+    """„още 80 дни“, „още 14 месеца“, „изтече преди 5 дни“"""
+    days = (expires - today).days
+    if days < 0:
+        return "изтече вчера" if days == -1 else f"изтече преди {-days} дни"
+    if days <= 1:
+        return ("изтича днес", "изтича утре")[days]
+    return f"още {days} дни" if days <= 90 else f"още {whole_months(today, expires)} месеца"
+
+
+# ---------- файл за календара ----------
+
+def calendar(contract: dict, title: str) -> bytes:
+    """iCalendar: целодневно събитие в деня на изтичането, с напомняния месец и седмица по-рано."""
+    day: date = contract["expires"]
+    lines = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//bills-dashboard//BG", "METHOD:PUBLISH", "BEGIN:VEVENT",
+             f"UID:{contract['service']}-{contract['property']}-{day:%Y%m%d}@bills-dashboard",
+             f"DTSTAMP:{date.today():%Y%m%d}T000000Z", f"DTSTART;VALUE=DATE:{day:%Y%m%d}",
+             f"DTEND;VALUE=DATE:{day + timedelta(days=1):%Y%m%d}", f"SUMMARY:{_escaped(title)}", "TRANSP:TRANSPARENT"]
+    for days in ALARM_DAYS:
+        lines += ["BEGIN:VALARM", "ACTION:DISPLAY", f"DESCRIPTION:{_escaped(title)}", f"TRIGGER:-P{days}D", "END:VALARM"]
+    lines += ["END:VEVENT", "END:VCALENDAR", ""]
+    return "\r\n".join(_folded(line) for line in lines).encode()
+
+
+def _escaped(text: str) -> str:
+    return text.replace("\\", "\\\\").replace(";", "\\;").replace(",", "\\,").replace("\n", " ")
+
+
+def _folded(line: str) -> str:
+    """Редовете са до 75 байта (RFC 5545), а кирилицата е по два байта на буква."""
+    out, size = "", 0
+    for char in line:
+        width = len(char.encode())
+        if size + width > 74:
+            out, size = out + "\r\n ", 1
+        out, size = out + char, size + width
+    return out

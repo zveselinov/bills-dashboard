@@ -110,6 +110,14 @@ table.b-table tr.sum td {{ font-weight: 700; border-top: 1px solid {t.axis}; }}
 [class*="st-key-line_cost_head"] {{ border-top: 0; padding-top: 0; min-height: 0; }}
 [class*="st-key-line_cost_sum_"], [class*="st-key-line_cost_total"] {{ border-top-color: {t.axis}; }}
 
+/* колко от срока на договора е минал */
+.b-term {{ margin: .2rem 0 .9rem; }}
+.b-term > div {{ height: 8px; border-radius: 4px; background: {t.grid}; overflow: hidden; }}
+.b-term u {{ display: block; height: 100%; background: {t.muted}; border-radius: 4px; }}
+.b-term.soon u {{ background: {t.heating}; }}
+.b-term p {{ display: flex; justify-content: space-between; margin: .3rem 0 0; color: {t.muted}; font-size: .9rem;
+             font-variant-numeric: tabular-nums; }}
+
 /* графика, в която колоните се кликат */
 [class*="st-key-pick_"] .nsewdrag {{ cursor: pointer; }}
 

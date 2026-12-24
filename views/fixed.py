@@ -8,8 +8,10 @@ import streamlit as st
 from bills import insights, theme, ui
 from bills import months as mm
 from bills.config import COMMON, MONTHS_SHORT, RECURRING, SERVICES
+from bills.forms import cell, change_price, editor, money
+from bills.forms import month_names as month_choices
 from bills.ledger import group_recurring, monthly_amount, tariff_for, tax_amount
-from bills.ui import eur, num, parse_amount
+from bills.ui import eur, num
 
 t = theme.tokens()
 store = ui.store()
@@ -19,87 +21,13 @@ service_keys = {name: key for key, name in SERVICES.items()}
 today = date.today()
 this_month = mm.of(today)
 recurring, overrides, expenses, taxes = store.recurring(), store.overrides(), store.expenses(), store.taxes()
-MONEY = {"format": "%.2f", "step": 0.01}
-PER = {"месец": "month", "година": "year"}
-
-# Месецът се избира от списък: клетките за дата зависят от езика на браузъра и приемат година 0027.
-# 6 месеца напред: при писане „март“ първото съвпадение е най-близкият до днес март
-used = [*ui.get_ledger().months[:1], *(r["valid_from"] for r in recurring), *(e["month"] for e in expenses)]
-choices = mm.span(min([f"{today.year - 1}-01", *used]), max([mm.add(this_month, 6), *used]))
-month_names = {m: mm.label(m, full=True) for m in reversed(choices)}
+month_names = month_choices()
 month_keys = {name: m for m, name in month_names.items()}
-
-
-# ---------- промяна на цена ----------
-
-def both(monthly: float) -> str:
-    return f"**{eur(monthly)}** на месец, **{eur(12 * monthly)}** на година"
-
-
-def change_price(service: str | None = None, prop: str | None = None) -> None:
-    """Прозорец за нова или поправена цена. Без услуга: добавя нов разход."""
-    title = "Нов постоянен разход" if service is None else ui.pair_name(prop, service, names)
-    st.dialog(title)(_price_form)(service, prop)
-
-
-def _price_form(service: str | None, prop: str | None) -> None:
-    if service is None:
-        left, right = st.columns(2)
-        service = left.selectbox("Разход", RECURRING, format_func=SERVICES.get, index=None, placeholder="Избери")
-        prop = right.selectbox("За", list(names), format_func=names.get, index=None, placeholder="Избери")
-        if service is None or prop is None:
-            return
-    known = sorted((r for r in store.recurring() if (r["service"], r["property"]) == (service, prop)),
-                   key=lambda r: r["valid_from"])
-    now = tariff_for(known, this_month)[0] if known else {"amount": None, "per": "month", "speed_mbps": None}
-
-    left, right = st.columns([1.2, 1], vertical_alignment="bottom")
-    amount = parse_amount(left.text_input("Сума, €", value="" if now["amount"] is None else num(now["amount"]),
-                                          key=f"price_{service}_{prop}"))
-    per = right.segmented_control("За колко време е сумата", list(PER), required=True, key=f"per_{service}_{prop}",
-                                  default=next(name for name, key in PER.items() if key == now["per"]),
-                                  label_visibility="collapsed")
-    speed = None
-    if service == "internet":
-        speed = parse_amount(st.text_input("Скорост, Mbps", value=f"{now['speed_mbps']:g}" if now["speed_mbps"] else "",
-                                           key=f"speed_{service}_{prop}"))
-    since = month_keys[st.selectbox("Важи от", list(month_keys), key=f"since_{service}_{prop}",
-                                    index=list(month_keys.values()).index(this_month))]
-    backfill = not known and st.checkbox("Плащах толкова и преди това", key=f"backfill_{service}_{prop}",
-                                         help="Попълва и по-старите месеци, за които няма друга сума")
-
-    if amount is None:
-        st.caption("Напиши сумата, например 12,50.")
-    else:
-        monthly = monthly_amount({"amount": amount, "per": PER[per]})
-        st.markdown(both(monthly) if amount else "0 спира разхода от този месец нататък.")
-        if any(r["valid_from"] == since for r in known):
-            st.caption(f"Поправя цената, въведена от {month_names[since]}.")
-        elif earlier := [r for r in known if r["valid_from"] < since]:
-            st.caption(f"До {mm.label(mm.add(since, -1), full=True)} остава досегашната цена, "
-                       f"{eur(monthly_amount(earlier[-1]))} на месец.")
-    if st.button("Запази", type="primary", disabled=amount is None, key=f"set_{service}_{prop}"):
-        store.set_tariff(service, prop, amount, PER[per], since, speed or None, backfill)
-        st.toast(f"Запазено: {ui.pair_name(prop, service, names)}")
-        st.rerun()
-
-    if known:
-        st.markdown("**Въведени цени**")
-        with st.container(gap=None):
-            for r in reversed(known):
-                row = ui.line(f"tariff_{r['id']}")
-                speed_text = f", {r['speed_mbps']:g} Mbps" if r["speed_mbps"] else ""
-                row.html(f"от {month_names[r['valid_from']]}{speed_text}", width="stretch")
-                row.html(f"<div class='b-r'>{eur(r['amount'])} на {'година' if r['per'] == 'year' else 'месец'}</div>",
-                         width="content")
-                if row.button("", key=f"drop_{r['id']}", icon=":material/delete:", type="tertiary", help="Изтрий цената"):
-                    store.delete_tariff(r["id"])
-                    st.rerun()
 
 
 # ---------- колко е всичко, на месец и на година ----------
 
-costs = insights.fixed_costs(recurring, taxes, this_month)
+costs = insights.fixed_costs(recurring, taxes, this_month, store.contracts())
 by_property = {p: [c for c in costs if c.property == p] for p in names}
 by_property = {p: cs for p, cs in by_property.items() if cs}
 
@@ -151,6 +79,8 @@ with card, st.container(gap=None):
             if c.upcoming:
                 since += (f"<br>от {month_names[c.upcoming['valid_from']]}: "
                           f"{num(monthly_amount(c.upcoming))} на месец")
+            if c.contract and c.contract["expires"]:
+                since += f"<br>договор до {ui.day(c.contract['expires'])}"
             row = cost_line(f"{p}_{c.service}_{i}", escape(c.name), since, num(c.monthly), num(c.yearly), "b-indent")
             if c.tariff is None:
                 row.html("&nbsp;", width=EDIT)
@@ -162,64 +92,15 @@ with card, st.container(gap=None):
                   "b-strong").html("&nbsp;", width=EDIT)
 
 
-# ---------- таблици за писане ----------
+# ---------- по месеци: интернет, такса ----------
 
-def shown(value, empty: str = "празно") -> str:
-    if value is None or pd.isna(value):
-        return empty
-    return num(value) if isinstance(value, float) else str(value)
-
-
-def pending(before: pd.DataFrame, after: pd.DataFrame, cleared: str) -> str:
-    """Какво точно ще се запише: „Телефон, дек: 10,00 → 15,30“. Сгрешена цифра се вижда преди „Запази“."""
-    if len(after) > len(before):
-        return f"Незапазено: {ui.count(len(after) - len(before), 'нов ред', 'нови реда')}"
-    if len(after) < len(before):
-        return f"Незапазено: {ui.count(len(before) - len(after), 'изтрит ред', 'изтрити реда')}"
-    changes = []
-    for (_, was), (_, now) in zip(before.iterrows(), after.iterrows()):
-        for column in before.columns:
-            old, new = was[column], now[column]
-            if old != new and not (pd.isna(old) and pd.isna(new)):
-                changes.append(f"{shown(was.iloc[0])}, {column}: {shown(old)} → {shown(new, cleared)}")
-    more = f" и още {len(changes) - 3}" if len(changes) > 3 else ""
-    return f"Незапазено: {'; '.join(changes[:3])}{more}"
-
-
-def editor(frame: pd.DataFrame, name: str, columns: dict, save, cleared: str = "празно", **kwargs) -> None:
-    """Таблица с бутони „Запази“ и „Откажи“. Нищо не се пише в базата, преди да е натиснат „Запази“.
-
-    cleared: какво означава изтрита клетка.
-    """
-    version = st.session_state.setdefault(f"{name}_version", 0)
-    edited = st.data_editor(frame, key=f"{name}_{version}", hide_index=True, column_config=columns, placeholder="", **kwargs)
-    changed = not edited.reset_index(drop=True).equals(frame.reset_index(drop=True))
-    row = st.container(horizontal=True, vertical_alignment="center")
-    if row.button("Запази", key=f"{name}_save", type="primary", disabled=not changed):
-        save(edited)
-        st.session_state[f"{name}_version"] += 1
-        st.toast("Запазено")
-        st.rerun()
-    if changed and row.button("Откажи", key=f"{name}_cancel", type="tertiary"):
-        st.session_state[f"{name}_version"] += 1
-        st.rerun()
-    if changed:
-        row.caption(pending(frame, edited, cleared))
-
-
-def cell(value) -> float | None:
-    return None if value is None or pd.isna(value) else round(float(value), 2)
-
-
-# ---------- по месеци: телефон, интернет, такса ----------
-
-first_year = min([int(r["valid_from"][:4]) for r in recurring] + [int(m[:4]) for _, _, m in overrides] + [today.year])
-years = list(range(first_year, today.year + 2))
-groups = group_recurring(recurring)
+groups = {pair: tariffs for pair, tariffs in group_recurring(recurring).items() if pair[1] != "phone"}
 
 if groups:
-    card = st.card("Месец с друга сума", caption="Ако за един месец си платил повече, например за телефон, "
-                   "напиши сумата в клетката. Изтрий я и се връща редовната цена.")
+    first_year = min(int(t["valid_from"][:4]) for tariffs in groups.values() for t in tariffs)
+    years = list(range(min(first_year, today.year), today.year + 2))
+    card = st.card("Месец с друга сума", caption="Ако за един месец си платил различно, напиши сумата в клетката. "
+                   "Изтрий я и се връща редовната цена. Телефонът се въвежда в „Телефон“.")
     year = card.header_extras.segmented_control("Година", years, default=today.year, required=True, key="fixed_year",
                                                 label_visibility="collapsed")
     with card:
@@ -250,12 +131,13 @@ if groups:
         frame[[*MONTHS_SHORT, whole_year]] = frame[[*MONTHS_SHORT, whole_year]].astype(float)
         editor(frame, f"months_{year}", {
             "Разход": st.column_config.TextColumn(disabled=True, pinned=True, width=222),
-            **{m: st.column_config.NumberColumn(min_value=0.0, width=56, **MONEY) for m in MONTHS_SHORT},
-            whole_year: st.column_config.NumberColumn(disabled=True, width=84, format="%.2f"),
+            **{m: money(56) for m in MONTHS_SHORT},
+            whole_year: money(84, disabled=True),
         }, save_months, cleared="редовната цена")
         manual = [f"{ui.pair_name(p, s, names)} за {mm.label(m, full=True)}: {eur(v)}"
                   + (f" вместо {eur(regular[(p, s, m)])}" if regular.get((p, s, m)) is not None else "")
-                  for (s, p, m), v in sorted(overrides.items(), key=lambda kv: kv[0][2]) if m.startswith(str(year))]
+                  for (s, p, m), v in sorted(overrides.items(), key=lambda kv: kv[0][2])
+                  if m.startswith(str(year)) and s != "phone"]
         if manual:
             st.caption("Въведени на ръка: " + "; ".join(manual))
 
@@ -279,7 +161,7 @@ with st.card("Данъци", caption=f"Въведи сумите за {today.yea
         "Обект": st.column_config.TextColumn(required=True, width="large"),
         "Партида": st.column_config.TextColumn(),
         "Апартамент": st.column_config.SelectboxColumn(options=list(names.values()), default=names[COMMON], required=True),
-        **{str(y): st.column_config.NumberColumn(min_value=0.0, **MONEY) for y in tax_years},
+        **{str(y): money() for y in tax_years},
     }, save_taxes, num_rows="dynamic")
     tiles = []
     for y in [y for y in tax_years if any(y in i["amounts"] for i in taxes)]:
@@ -311,7 +193,7 @@ with st.card("Еднократни разходи", caption="Ремонт, та�
                                                    required=True),
         "Апартамент": st.column_config.SelectboxColumn(options=list(names.values()), required=True),
         "Описание": st.column_config.TextColumn(width="large"),
-        "Сума, €": st.column_config.NumberColumn(required=True, **MONEY),
+        "Сума, €": money(negative=True, required=True),
     }, save_expenses, num_rows="dynamic")
     if replaced := ui.get_ledger().replaced:
         listed = "; ".join(f"{ui.pair_name(e['property'], e['service'], names)} за {mm.label(e['month'], full=True)}"

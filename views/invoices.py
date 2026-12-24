@@ -7,9 +7,9 @@ from html import escape
 import pandas as pd
 import streamlit as st
 
-from bills import export, gaps, ingest, panels, theme, ui
+from bills import export, gaps, ingest, library, panels, theme, ui
 from bills import months as mm
-from bills.config import ARCHIVE_DIR, COMMON, DOC_TYPES, INBOX_DIR, METERED, PROVIDERS, SERVICES
+from bills.config import COMMON, DOC_TYPES, INVOICES_DIR, METERED, PROVIDERS, SERVICES, TRASH
 from bills.pdf import ANNUAL
 from bills.ui import day, eur, num
 
@@ -24,9 +24,10 @@ uploads = st.file_uploader(
     type=["pdf", "zip"], accept_multiple_files=True, key=f"upload_{round_}")
 if uploads:
     st.session_state["last_import"] = ui.import_with_progress(
-        lambda p: ingest.ingest_many(store, [(u.name, u.getvalue()) for u in uploads], p), len(uploads))
+        lambda p: ingest.ingest_many(store, [(u.name, u.getvalue()) for u in uploads], p, ui.upload_folder()), len(uploads))
     st.session_state["upload_round"] += 1
     st.rerun()
+st.caption(f"Или ги копирай на сървъра в `{INVOICES_DIR}`. При отваряне апът ги прочита и ги подрежда по услуга и година.")
 
 book, docs = ui.get_ledger(), ui.documents()
 names = store.properties()
@@ -53,7 +54,7 @@ if results := st.session_state.get("last_import"):
     parts += [ui.count(len(bad), "не се прочете", "не се прочетоха")] if bad else []
     with st.container(border=True):
         head = st.container(horizontal=True, vertical_alignment="center")
-        head.markdown(f"**Качването приключи: {', '.join(parts)}**")
+        head.markdown(f"**Прочетени файлове: {', '.join(parts)}**")
         if head.button("Скрий", type="tertiary"):
             del st.session_state["last_import"]
             st.rerun()
@@ -68,9 +69,11 @@ if results := st.session_state.get("last_import"):
             ui.html(ui.table(["Файл", "Доставчик", "Апартамент", "Месец", "Сума"], shown, text=True))
             if len(lines) > len(shown):
                 st.caption(f"и още {len(lines) - len(shown)} в списъка по-долу")
-        for r in bad:
-            st.error(f"{r.filename}: {r.message}. Сумата може да се въведе на ръка в „Постоянни разходи“, "
-                     "раздел „Еднократни разходи“.", icon=":material/error:")
+        for r in bad[:3]:
+            st.error(f"{r.filename}: {r.message}. Ако е за телефон, сумата се въвежда в „Телефон“; друга сметка се "
+                     "въвежда в „Постоянни разходи“, раздел „Еднократни разходи“.", icon=":material/error:")
+        if len(bad) > 3:
+            st.caption(f"и още {len(bad) - 3} файла, които не са познати фактури; всички са в „Изтегляне и поддръжка“")
         if same:
             with st.expander(f"Повторени файлове: {len(same)}"):
                 for r in same:
@@ -92,7 +95,7 @@ for account in [a for a in store.accounts() if a["property"] is None]:
             st.rerun()
 
 if not docs:
-    st.info(f"Още няма фактури. Освен оттук, PDF може да се пусне и в папка `{INBOX_DIR}` на сървъра.")
+    st.info("Още няма фактури.")
     st.stop()
 
 # ---------- покритие ----------
@@ -180,7 +183,7 @@ def first_page(path: str, stamp: int) -> bytes | None:
 
 def details(d: dict) -> None:
     provider = PROVIDERS[d["provider"]][1]
-    path = ARCHIVE_DIR / d["stored_path"]
+    path = library.locate(d)
     left, right = st.columns([1, 1.15], gap="large")
     with left:
         st.subheader(f"{DOC_TYPES[d['doc_type']]} № {d['number']}", anchor=False)
@@ -193,6 +196,8 @@ def details(d: dict) -> None:
             ["Издадена", day(d["issue_date"])], ["Срок за плащане", day(d["due_date"]) if d["due_date"] else "няма"],
             ["Без ДДС", f"{num(d['net'])} {currency}"], ["ДДС", f"{num(d['vat'])} {currency}"],
             ["Общо", f"<b>{num(d['total'])} {currency}</b>" + (f" ({eur(d['total_eur'])})" if currency != "€" else "")],
+            ["Файл", f'<span style="white-space:normal">{escape(d["stored_path"])}</span>' if path
+             else "PDF-ът го няма в папката"],
         ]
         ui.html(ui.table(["", ""], rows))
         for text in d["warnings"]:
@@ -203,20 +208,24 @@ def details(d: dict) -> None:
             st.info(f"Прогнозна фактура, сторнирана от изравнителна № {annual['number']}. В сметката влиза реалната "
                     "сума от изравнителната плюс таксата за дялово разпределение.", icon=":material/sync_alt:")
         actions = st.container(horizontal=True)
-        if path.is_file():
+        if path:
             actions.download_button("Изтегли PDF", path.read_bytes(), file_name=f"{provider} {d['number']}.pdf",
                                     mime="application/pdf", icon=":material/download:", on_click="ignore")
         if actions.button("Не е платена" if d["paid"] else "Отбележи като платена", icon=":material/check:"):
             store.set_paid(d["id"], not d["paid"])
             st.rerun()
         with actions.popover("Изтрий", icon=":material/delete:"):
-            st.write("Фактурата излиза от сметката. PDF-ът остава на сървъра в папка trash.")
+            st.write(f"Фактурата излиза от сметката. PDF-ът отива в `{INVOICES_DIR / TRASH}`.")
             if st.button("Изтрий фактурата", type="primary"):
-                ingest.remove(store, d)
-                st.toast(f"Изтрита: № {d['number']}")
-                st.rerun()
+                try:
+                    ingest.remove(store, d)
+                except OSError as exc:
+                    st.error(f"Не е изтрита. Папката с фактурите: {exc.strerror or exc}")
+                else:
+                    st.toast(f"Изтрита: № {d['number']}")
+                    st.rerun()
     with right:
-        if path.is_file() and (image := first_page(str(path), path.stat().st_mtime_ns)):
+        if path and (image := first_page(str(path), path.stat().st_mtime_ns)):
             st.image(image, caption="Първа страница")
 
 
@@ -228,16 +237,24 @@ if picked and picked.selection.rows:
 
 with st.expander("Изтегляне и поддръжка", icon=":material/build:"):
     row = st.container(horizontal=True)
-    row.download_button("Всички данни (Excel)", lambda: export.to_excel(book, docs, names), file_name="smetki.xlsx",
+    row.download_button("Всички данни (Excel)", lambda: export.to_excel(book, docs, names, store), file_name="smetki.xlsx",
                         icon=":material/table_view:", on_click="ignore")
-    row.download_button("Всички PDF-и (ZIP)", export.archive_zip, file_name="fakturi.zip", icon=":material/folder_zip:",
-                        on_click="ignore")
+    row.download_button("Всички PDF-и (ZIP)", lambda: export.archive_zip(docs), file_name="fakturi.zip",
+                        icon=":material/folder_zip:", on_click="ignore")
     if row.button("Прочети наново всички PDF-и", icon=":material/refresh:",
                   help="След нова версия на апа, ако разчитането е подобрено"):
-        results = ui.import_with_progress(lambda p: ingest.rescan_archive(store, p), len(docs))
+        results = ui.import_with_progress(lambda p: ingest.read_again(store, p), len(docs), "Прочитам наново")
         failed = [r for r in results if r.status == ingest.ERROR]
         st.toast(f"Прочетени {len(results) - len(failed)} фактури" + (f", {len(failed)} с грешка" if failed else ""))
-    st.caption(f"PDF, пуснат в `{INBOX_DIR}`, се прибира сам при отваряне на апа. Архивът е в `{ARCHIVE_DIR}`.")
+    if lost := st.session_state.get("lost_pdfs"):
+        st.warning(f"{ui.count(len(lost), 'фактура е', 'фактури са')} без PDF: № {', '.join(lost[:10])}"
+                   + (f" и още {len(lost) - 10}" if len(lost) > 10 else "")
+                   + ". Сумите са в сметката. Качи ли се файлът пак, мястото му се попълва.", icon=":material/draft:")
+    others = [(rel, row["message"]) for rel, row in store.files().items() if row["status"] != ingest.KNOWN]
+    if others:
+        what = ui.count(len(others), "файл, който не влиза", "файла, които не влизат")
+        st.markdown(f"**В папката има и {what} в сметката**")
+        ui.html(ui.table(["Файл", "Защо"], [[escape(rel), escape(why)] for rel, why in others], text=True))
 
     old, problems = ui.excel()
     if len(old) or problems:

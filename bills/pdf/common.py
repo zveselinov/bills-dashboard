@@ -42,12 +42,19 @@ class Bill:
     warnings: list[str] = field(default_factory=list)
 
 
+MAX_PAGES = 12  # фактурите са до 3 страници; ръководство от 300 страници няма защо да се чете
+
+
 def extract_text(data: bytes) -> str:
     import pdfplumber
 
     try:
         with pdfplumber.open(io.BytesIO(data)) as pdf:
+            if len(pdf.pages) > MAX_PAGES:
+                raise ParseError("твърде дълъг за фактура")
             return "\n".join(page.extract_text() or "" for page in pdf.pages)
+    except ParseError:
+        raise
     except Exception as exc:  # повреден или защитен файл
         raise ParseError(f"PDF-ът не може да се отвори ({type(exc).__name__})") from exc
 

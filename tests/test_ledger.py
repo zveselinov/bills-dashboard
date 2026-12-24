@@ -1,5 +1,6 @@
 """Кой месец колко струва."""
-from datetime import date
+import random
+from datetime import date, timedelta
 
 import factory as f
 import pandas as pd
@@ -116,6 +117,11 @@ def test_one_month_can_be_overridden(two_flats):
     assert amount(book, "2026-07", "common") == 25.4 and amount(book, "2026-08", "common") == 10.0
 
 
+def test_payment_without_a_regular_price_is_counted(two_flats):
+    book = ledger.build(two_flats, [], {("phone", "common", "2026-07"): 25.4}, today=TODAY)
+    assert amount(book, "2026-07", "common") == 25.4 and amount(book, "2026-08", "common") == 0.0
+
+
 def test_costs_do_not_start_before_the_flat_does(two_flats):
     book = ledger.build(two_flats, [plan("internet", "ovcha_kupel", 60.0, "year", since="2026-11")], today=TODAY)
     months = book.select("ovcha_kupel")
@@ -171,18 +177,72 @@ def test_upcoming_payments(store, load):
          f.toplo("1600000002", D(2026, 10, 1), D(2026, 10, 31), due=D(2026, 12, 15)))
     due = insights.upcoming(store.documents(), TODAY)
     assert [d["number"] for d in due] == ["0100000001", "1600000001"]
-    assert due[0]["to_pay_eur"] == pytest.approx(8.13)  # тук старото салдо има значение
+    assert due[0]["to_pay_eur"] == pytest.approx(8.13)  # надплатеното се приспада
     store.set_paid(due[0]["id"], True)
     assert len(insights.upcoming(store.documents(), TODAY)) == 1
+
+
+def test_unpaid_old_balance_is_not_counted_twice(store, load):
+    """Октомври още не е платен и влиза като старо салдо в ноември. Той обаче си има свой ред."""
+    load(f.voda("0100000001", D(2026, 9, 16), D(2026, 10, 15), 8, issued=D(2026, 10, 26), due=D(2026, 12, 24)),
+         f.voda("0100000002", D(2026, 10, 16), D(2026, 11, 15), 8, issued=D(2026, 11, 26), due=D(2026, 12, 26),
+                old_balance=16.8))
+    assert [d["to_pay_eur"] for d in insights.upcoming(store.documents(), TODAY)] == [16.8, 16.8]
+
+
+def test_heating_discount_ends_before_the_due_date(store, load):
+    load(f.toplo("1600000001", D(2026, 11, 1), D(2026, 11, 30), hot=0.5, fee=10.0, due=D(2027, 1, 14)))
+    (bill,) = insights.upcoming(store.documents(), TODAY)
+    assert bill["discount"].until == D(2026, 12, 30) and bill["due_date"] == D(2027, 1, 14)
+    assert bill["discount"].amount == pytest.approx(0.03 * 0.5 * 100 * 1.2)  # без таксата за дялово разпределение
+    (bill,) = insights.upcoming(store.documents(), D(2026, 12, 31))
+    assert bill["discount"] is None
 
 
 def test_next_year_counts_the_new_flat_for_twelve_months(two_flats):
     """Люлин има 11 месеца, Овча купел 2. Досегашното е 11 + 2, напред са 12 + 12."""
     book = ledger.build(two_flats, today=TODAY)
     one, other = amount(book, "2026-11"), amount(book, "2026-11", "ovcha_kupel")
-    assert insights.next_year(book) == pytest.approx(12 * (one + other))
-    assert insights.next_year(book, "ovcha_kupel") == pytest.approx(12 * other)
+    assert insights.next_year(book, [], []) == pytest.approx(12 * (one + other))
+    assert insights.next_year(book, [], [], "ovcha_kupel") == pytest.approx(12 * other)
     assert book.rows["amount"].sum() == pytest.approx(11 * one + 2 * other)
+
+
+def test_next_year_uses_the_prices_already_known(two_flats):
+    """Декември по старата цена, единайсет месеца по новата; ремонтът не се повтаря всяка година."""
+    prices = [plan("phone", "common", 10.0), plan("phone", "common", 12.0, since="2027-01")]
+    taxes = [{"property": "lyulin", "amounts": {2026: 48.0, 2027: 60.0}}]
+    repair = [{"month": "2026-08", "service": "other", "property": "lyulin", "label": "Ремонт", "amount": 300.0}]
+    plain = insights.next_year(ledger.build(two_flats, today=TODAY), [], [])
+    book = ledger.build(two_flats, prices, taxes=taxes, expenses=repair, today=TODAY)
+    assert insights.next_year(book, prices, taxes) == pytest.approx(plain + 10 + 11 * 12 + 4 + 11 * 5)
+    assert insights.next_year(book.only(["phone"]), prices, taxes) == pytest.approx(10 + 11 * 12)
+    assert insights.next_year(book, prices, taxes, "common") == pytest.approx(10 + 11 * 12)
+
+
+def test_next_year_is_silent_when_heating_covers_only_the_winter(store, load):
+    for m in ("2026-10", "2026-11"):
+        start, end = mm.bounds(m)
+        load(f.toplo(f"16{m.replace('-', '')}00", start, end, heating=1.0, due=end))
+    book = ledger.build(store.documents(), today=TODAY)
+    assert insights.next_year(book, [], []) is None
+
+
+@pytest.mark.parametrize("seed", range(5))
+def test_every_invoice_is_counted_exactly_once(store, load, seed):
+    """Каквито и да са периодите, сборът в книгата е сборът на фактурите, до стотинка."""
+    rng, texts, start = random.Random(seed), [], D(2025, 1, 5)
+    for i in range(12):
+        end = start + timedelta(days=rng.choice((27, 30, 33, 61, 95)))
+        texts.append(f.voda(f"01000000{i + 10}", start, end, rng.randint(-3, 12), issued=end, due=end,
+                            currency=rng.choice(("лв", "евро"))))
+        start = end + timedelta(days=1)
+    load(*texts)
+    docs = store.documents()
+    book = ledger.build(docs, today=TODAY)
+    assert book.rows["amount"].sum() == pytest.approx(sum(d["total_eur"] for d in docs))
+    assert book.rows["qty"].sum() == pytest.approx(sum(d["consumption"] for d in docs))
+    assert not book.missing
 
 
 def test_only_real_reports_enter_the_weather_comparison(store, load):

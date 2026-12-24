@@ -4,17 +4,23 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
-# /app/data е mount-ът (/mnt/emmc). Всичко на апа живее в подпапка, за да не пипа чужди файлове.
+# /app/data е mount-ът (/mnt/emmc). Базата живее в подпапка, за да не пипа чужди файлове.
 DATA_DIR = Path(os.environ.get("DATA_DIR", "data"))
 HOME_DIR = Path(os.environ.get("BILLS_HOME", DATA_DIR / "bills"))
-EXCEL_DIR = Path(os.environ.get("EXCEL_DIR", DATA_DIR))
-
 DB_PATH = HOME_DIR / "bills.db"
-ARCHIVE_DIR = HOME_DIR / "invoices"   # оригиналните PDF-и, подредени по доставчик и година
-INBOX_DIR = HOME_DIR / "inbox"        # пусни PDF тук (scp/rsync) и апът го прибира сам
-TRASH_DIR = HOME_DIR / "trash"        # изтритите фактури отиват тук, не се губят
-BACKUP_DIR = HOME_DIR / "backups"
 SEED_FILE = HOME_DIR / "seed.json"    # начални постоянни разходи, чете се веднъж
+
+# Фактурите са отделно от базата. В docker-compose.yml пътят е един и същ отвън и вътре,
+# затова съобщенията на апа показват истинското място на сървъра.
+OLD_ARCHIVE_DIR = HOME_DIR / "invoices"  # до v3 PDF-ите бяха тук
+OLD_INBOX_DIR = HOME_DIR / "inbox"       # и се пускаха тук; още се приемат
+OLD_TRASH_DIR = HOME_DIR / "trash"
+OLD_BACKUP_DIR = HOME_DIR / "backups"
+INVOICES_DIR = Path(os.environ.get("INVOICES_DIR", OLD_ARCHIVE_DIR))
+TRASH = "_trash"    # подпапка за PDF-ите на изтритите фактури
+BACKUP = "_backup"  # подпапка за копията на базата: на друг диск от самата база
+
+EXCEL_DIRS = tuple(dict.fromkeys((Path(os.environ.get("EXCEL_DIR", DATA_DIR)), INVOICES_DIR)))
 
 BGN_PER_EUR = 1.95583
 
@@ -54,3 +60,4 @@ DEFAULT_PROPERTIES = (("lyulin", "Люлин"), ("ovcha_kupel", "Овча куп
 MONTHS_SHORT = ("яну", "фев", "мар", "апр", "май", "юни", "юли", "авг", "сеп", "окт", "ное", "дек")
 MONTHS_FULL = ("януари", "февруари", "март", "април", "май", "юни",
                "юли", "август", "септември", "октомври", "ноември", "декември")
+WEEKDAYS = ("понеделник", "вторник", "сряда", "четвъртък", "петък", "събота", "неделя")

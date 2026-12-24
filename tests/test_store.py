@@ -1,16 +1,16 @@
 """Качване, архив, партиди и начални данни."""
 import io
 import json
-import os
+import re
 import sqlite3
-import time
 import zipfile
 from datetime import date
 
 import factory as f
+import pandas as pd
 import pytest
 
-from bills import ingest, insights, ui
+from bills import forms, ingest, insights, ui
 from bills import months as mm
 from bills.store import Store
 
@@ -26,11 +26,11 @@ def accounts(store):
     return {a["account"]: a["property"] for a in store.accounts()}
 
 
-def test_duplicates_are_skipped(store, load, tmp_path):
+def test_duplicates_are_skipped(store, load, folder):
     (first, same_file, same_number) = load(POWER, POWER, POWER + "\nкопие")
     assert [r.status for r in (first, same_file, same_number)] == ["new", "duplicate", "duplicate"]
     assert len(store.documents()) == 1
-    assert (tmp_path / "invoices/electrohold/2026/2026-12-03_0400000001.pdf").is_file()
+    assert (folder / "Ток/2026/2026-12-03_0400000001.pdf").is_file()
 
 
 def test_flat_is_recognised_by_address(store, load):
@@ -54,37 +54,6 @@ def test_zip_and_bad_files(store, load):
         z.writestr("бележки.txt", "не е фактура")
     files = ingest.unpack([("всички.zip", buffer.getvalue()), ("развален.zip", b"xx"), ("b.pdf", b"y")])
     assert [name for name, _ in files] == ["a.pdf", "развален.zip", "b.pdf"]
-
-
-def test_inbox(store, load, tmp_path):
-    inbox = tmp_path / "inbox"
-    (inbox / "нови").mkdir(parents=True)
-    old = time.time() - 60
-    for name, text in (("нови/a.pdf", POWER), ("b.pdf", POWER), ("c.pdf", "нещо друго " * 40)):
-        (inbox / name).write_text(text)
-        os.utime(inbox / name, (old, old))
-    (inbox / "още-се-копира.pdf").write_text(WATER_2)
-    results = ingest.ingest_inbox(store, inbox=inbox, archive=tmp_path / "invoices")
-    assert sorted(r.status for r in results) == ["duplicate", "error", "new"]
-    left = sorted(p.relative_to(inbox).as_posix() for p in inbox.rglob("*") if p.is_file())
-    assert left == ["duplicates/a.pdf", "failed/c.pdf", "още-се-копира.pdf"]
-    assert not ingest.inbox_files(inbox)
-
-
-def test_rescan_keeps_choices(store, load, tmp_path):
-    load(POWER, POWER_2)
-    store.assign_account("electrohold", "300000000002", "ovcha_kupel")
-    store.set_paid(store.find_document("electrohold", "0400000001")["id"], True)
-    ingest.rescan_archive(store, archive=tmp_path / "invoices")
-    assert len(store.documents()) == 2 and accounts(store)["300000000002"] == "ovcha_kupel"
-    assert store.find_document("electrohold", "0400000001")["paid"] == 1
-
-
-def test_removed_invoice_goes_to_trash(store, load, tmp_path):
-    load(POWER)
-    ingest.remove(store, store.documents()[0], archive=tmp_path / "invoices", trash=tmp_path / "trash")
-    assert not store.documents() and (tmp_path / "trash/2026-12-03_0400000001.pdf").is_file()
-    assert load(POWER)[0].status == "new"  # може да се качи пак
 
 
 def test_seed_is_loaded_once(store, tmp_path):
@@ -134,9 +103,22 @@ def test_fixed_costs_per_month_and_per_year():
 
 @pytest.mark.parametrize("text, amount", [
     ("12,50", 12.5), ("12.5", 12.5), ("1 234,50 €", 1234.5), ("1.234,50", 1234.5), ("0", 0.0),
-    ("", None), ("много", None), ("-5", None), ("1,2,3", None)])
+    ("", None), ("много", None), ("-5", None), ("1,2,3", None), ("22 лв", 11.25), ("22,50лв.", 11.5), ("лв", None)])
 def test_amount_with_comma_or_dot(text, amount):
     assert ui.parse_amount(text) == amount
+
+
+def test_grid_shows_and_reads_amounts_the_same_way_in_every_language():
+    """Клетката е текст: браузър на английски иначе отхвърля „18,40“, без да каже."""
+    frame = pd.DataFrame({"Разход": ["Интернет", None], "яну": [1234.5, None], "Общо": [0.0, -3.1]})
+    shown = forms.as_text(frame)
+    assert shown["яну"].tolist() == ["1\u00a0234,50", None] and shown["Общо"].tolist() == ["0,00", "\u22123,10"]
+    pd.testing.assert_frame_equal(forms.as_numbers(shown, frame), frame)
+    shown["яну"] = ["18,40", "18.4 €"]
+    assert forms.as_numbers(shown, frame)["яну"].tolist() == [18.4, 18.4]
+    allowed = re.compile(forms.money()["type_config"]["validate"])
+    assert all(allowed.match(t) for t in ("18,40", "18.40", "1\u00a0234,50", "0")) and not allowed.match("-5")
+    assert not any(allowed.match(t) for t in ("много", "1,2,3", "18,405")) and allowed.match("5 €")
 
 
 def test_overrides_and_taxes_round_trip(store):
@@ -148,13 +130,17 @@ def test_overrides_and_taxes_round_trip(store):
     assert store.taxes()[0]["amounts"] == {2026: 19.0}
 
 
-def test_backup_once_a_day(store, tmp_path):
-    folder = tmp_path / "backups"
-    folder.mkdir()
-    for day in range(1, 21):
-        (folder / f"bills-2026-01-{day:02d}.db").touch()
-    assert store.backup(folder).is_file() and store.backup(folder) is None
-    assert len(list(folder.iterdir())) == 14
+def test_backup_once_a_day_and_the_first_of_every_month_forever(store, tmp_path):
+    copies = tmp_path / "copies"
+    copies.mkdir()
+    for month in (1, 2):
+        for day in range(3, 21):
+            (copies / f"bills-2026-{month:02d}-{day:02d}.db").touch()
+    store.set_meta("проба", "има я")
+    made = store.backup(copies)
+    assert Store(made).get_meta("проба") == "има я" and store.backup(copies) is None
+    left = sorted(p.stem[6:] for p in copies.iterdir())
+    assert left[:2] == ["2026-01-03", "2026-02-03"] and len(left) == 2 + 14  # най-старите на месеца и последните 14
 
 
 @pytest.mark.parametrize("months, text", [

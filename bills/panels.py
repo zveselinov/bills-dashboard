@@ -1,4 +1,4 @@
-"""Панели за повече от една страница: липсващи и очаквани фактури, един месец отблизо."""
+"""Панели за повече от една страница: липсващи фактури, договори, телефонът за месеца, един месец отблизо."""
 from __future__ import annotations
 
 from datetime import date
@@ -6,9 +6,9 @@ from html import escape
 
 import streamlit as st
 
-from . import gaps, theme, ui
+from . import contracts, gaps, library, phone, theme, ui
 from . import months as mm
-from .config import ARCHIVE_DIR, COMMON, DOC_TYPES, PROVIDERS, SERVICES
+from .config import COMMON, DOC_TYPES, PROVIDERS, SERVICES
 from .ledger import Ledger
 from .pdf import ANNUAL, INVOICE
 from .ui import eur, num
@@ -72,6 +72,59 @@ def expected_table(items: list[gaps.Expected], today: date) -> None:
     ui.html(ui.table(["Следваща фактура", ""], rows))
 
 
+# ---------- договори и телефон ----------
+
+def contract_name(c: dict, names: dict[str, str]) -> str:
+    """„Телефон, A1“, „Интернет Люлин, Vivacom“"""
+    where = "" if c["property"] == COMMON else f" {names[c['property']]}"
+    return f"{SERVICES[c['service']]}{where}, {c['operator']}"
+
+
+def contract_warnings(today: date) -> None:
+    """Напомня два месеца по-рано; изтеклият договор остава на екрана, докато не се въведе нов."""
+    names, everyone = ui.store().properties(), ui.store().contracts()
+    for c in contracts.ending(everyone, today):
+        if contracts.is_urgent(everyone, c, today):
+            tense = "изтече" if c["expires"] < today else "изтича"
+            page = "Телефон" if c["service"] == "phone" else "Постоянни разходи"
+            st.warning(f"**{contract_name(c, names)}**: договорът {tense} на {ui.long_day(c['expires'])} "
+                       f"({contracts.left(c['expires'], today)}). Новият се въвежда в „{page}“.",
+                       icon=":material/event_busy:")
+
+
+def contract_lines(today: date, prop: str | None = None) -> None:
+    """Кога изтича всеки договор, най-близкият е първи."""
+    names, everyone = ui.store().properties(), ui.store().contracts()
+    rows = []
+    for c in contracts.ending(everyone, today):
+        if prop in (None, c["property"]):
+            after = contracts.following(everyone, c)
+            then = f"<br><small class='b-muted'>после {escape(after['operator'])}</small>" if after else ""
+            rows.append([escape(contract_name(c, names)) + then,
+                         f"{ui.day(c['expires'])}<br><small class='b-muted'>{contracts.left(c['expires'], today)}</small>"])
+    if rows:
+        ui.html(ui.table(["Договор", "Изтича"], rows))
+
+
+def phone_line(today: date) -> None:
+    """„Телефон за декември: Впиши“. Показва се, докато месецът не е въведен."""
+    month = phone.awaited(ui.store().overrides(), today)
+    usual = phone.usual(ui.store().recurring(), month) if month else None
+    if month is None or usual is None:  # без цена за телефон редът само би пречел
+        return
+    row = ui.line("phone")
+    row.html(f"Телефон за {mm.label(month, full=True)}<br>"
+             f"<small class='b-muted'>още не е въведен, по договор е {eur(usual)}</small>", width="stretch")
+    with row.popover("Впиши", help="Впиши колко си платил"):
+        amount = ui.parse_amount(st.text_input("Платено, €", value=num(usual), key=f"phone_amount_{month}"))
+        if st.button("Запази", type="primary", disabled=amount is None, key=f"phone_save_{month}"):
+            ui.store().set_overrides({(*phone.PHONE, month): amount})
+            st.toast(f"Записано: телефон за {mm.label(month, full=True)}, {eur(amount)}")
+            st.rerun()
+
+
+# ---------- един месец отблизо ----------
+
 def month_details(month: str, prop: str | None = None) -> None:
     """Прозорец с всичко зад сумата за един месец: редовете, фактурите, какво липсва."""
     st.dialog(mm.label(month, full=True).capitalize(), width="medium")(_month_details)(month, prop)
@@ -131,8 +184,7 @@ def _origin(service: str, part, docs: list[dict]) -> str:
 
 
 def _pdf_button(line, d: dict) -> None:
-    path = ARCHIVE_DIR / d["stored_path"]
-    if path.is_file():
+    if path := library.locate(d):
         line.download_button("", path.read_bytes(), file_name=f"{PROVIDERS[d['provider']][1]} {d['number']}.pdf",
                              mime="application/pdf", icon=":material/picture_as_pdf:", type="tertiary", width=36,
                              help=f"Изтегли № {d['number']}", on_click="ignore", key=f"pdf_{d['id']}")

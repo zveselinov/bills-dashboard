@@ -10,6 +10,7 @@ data/
 *.patch
 *.db
 seed.json
+.env
 
 __pycache__/
 *.pyc

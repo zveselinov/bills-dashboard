@@ -2,20 +2,34 @@
 from __future__ import annotations
 
 import re
+import time
 from collections.abc import Callable
 from datetime import date
 from html import escape
+from pathlib import Path
 
 import pandas as pd
 import streamlit as st
 
-from . import gaps, ingest, insights, ledger, legacy_excel
+from . import contracts, gaps, ingest, insights, ledger, legacy_excel, library
 from . import months as mm
-from .config import COMMON, INBOX_DIR, SEED_FILE, SERVICES
+from .config import (
+    BACKUP,
+    BGN_PER_EUR,
+    COMMON,
+    INVOICES_DIR,
+    MONTHS_FULL,
+    OLD_ARCHIVE_DIR,
+    OLD_BACKUP_DIR,
+    SEED_FILE,
+    SERVICES,
+    WEEKDAYS,
+)
 from .store import Store
 from .theme import Tokens, service_color
 
 MINUS, NBSP = "\u2212", "\u00a0"
+SCAN_EVERY = 15  # секунди: иначе всеки клик обикаля папката с фактурите
 
 
 def is_phone() -> bool:
@@ -53,7 +67,13 @@ def percent(now: float, before: float) -> str:
 
 
 def parse_amount(text: str) -> float | None:
-    """„12,50“, „12.50“, „1 234,50 €“ -> число. Полето за числа на Streamlit изяжда запетаята: 15,30 става 1530."""
+    """„12,50“, „12.50“, „1 234,50 €“ -> число; „22 лв“ се обръща в евро, за суми отпреди 2026.
+
+    Полето за числа на Streamlit изяжда запетаята: 15,30 става 1530.
+    """
+    if leva := re.fullmatch(r"(.*\d)\s*(?:лв|лева|bgn)\.?\s*", text or "", re.I):
+        amount = parse_amount(leva[1])
+        return None if amount is None else round(amount / BGN_PER_EUR, 2)
     clean = re.sub(r"[\s\u00a0€]", "", text or "")
     if "," in clean and "." in clean:  # първият знак е за хилядите
         clean = clean.replace(min(",.", key=clean.rfind), "")
@@ -67,6 +87,11 @@ def count(n: int, one: str, many: str) -> str:
 
 def day(d: date) -> str:
     return f"{d.day:02d}.{d.month:02d}.{d.year}"
+
+
+def long_day(d: date) -> str:
+    """„14 март 2027, неделя“"""
+    return f"{d.day} {MONTHS_FULL[d.month - 1]} {d.year}, {WEEKDAYS[d.weekday()]}"
 
 
 # ---------- данни ----------
@@ -125,37 +150,72 @@ def missing_invoices(book: ledger.Ledger, months: list[str], prop: str | None = 
     return [found[pair][m] for m in months for pair in book.missing_in(m, prop)]
 
 
-def import_with_progress(action, waiting: int) -> list[ingest.Result]:
-    """action(progress) внася файловете; лентата показва докъде е стигнало."""
-    bar = st.progress(0.0, text=f"Чета {waiting} файла…")
-    results = action(lambda i, n, name: bar.progress(i / n, text=f"{i} от {n}: {name}"))
+def import_with_progress(action, waiting: int, doing: str = "Чета") -> list[ingest.Result]:
+    """action(progress) обработва файловете; лентата показва докъде е стигнало."""
+    bar = st.progress(0.0, text=f"{doing}: {count(waiting, 'файл', 'файла')}")
+    results = action(lambda i, n, name: bar.progress(i / n, text=f"{doing} {i} от {n}: {name}"))
     bar.empty()
     return results
 
 
 def housekeeping() -> None:
-    """При всяко отваряне: начални данни (веднъж), копие на базата (веднъж на ден), файлове от inbox/.
-
-    След нова версия на апа: наново прочита фактурите, за които парсерът вече знае повече.
-    """
+    """При отваряне: начални данни (веднъж), копие на базата (веднъж на ден), новото в папката с фактурите."""
     try:
         store().load_seed(SEED_FILE)
     except (ValueError, KeyError) as exc:  # сгрешен JSON; таблото пак трябва да се отвори
         st.warning(f"Началните данни в {SEED_FILE} не се четат: {exc}")
+    state = st.session_state
+    if time.monotonic() - state.get("folder_checked", -SCAN_EVERY) >= SCAN_EVERY:
+        state["folder_problem"] = _tidy_folder()
+        state["folder_checked"] = time.monotonic()
+    if state["folder_problem"]:
+        st.error(state["folder_problem"], icon=":material/folder_off:")
+
+
+def _tidy_folder() -> str | None:
+    """Връща какво пречи на папката с фактурите, ако има нещо. Таблото трябва да се отвори и без нея."""
+    s, online = store(), library.answers()
+    reason = library.problem()
+    st.session_state["lost_pdfs"] = []
     try:
-        store().backup()
-        if old := ingest.outdated(store()):
-            import_with_progress(lambda p: ingest.rescan_archive(store(), p, files=old), len(old))
-        waiting = ingest.inbox_files(INBOX_DIR)
-        results = import_with_progress(lambda p: ingest.ingest_inbox(store(), p), len(waiting)) if waiting else []
-    except OSError as exc:  # права върху mount-а; таблото пак трябва да се отвори
-        st.warning(f"Няма достъп до папката с данни: {exc}")
-        return
-    if results:
+        copy = s.backup(OLD_BACKUP_DIR if reason else INVOICES_DIR / BACKUP)
+        if copy and reason is None:
+            library.adopt(copy.parent)
+            library.adopt(copy)
+        if not online:
+            return (f"Папката `{INVOICES_DIR}` не отговаря, може би сървърът ѝ е изключен. Сумите са от базата и са "
+                    "наред, само PDF-ите ги няма. Качените сега фактури ще отидат там, щом се върне.")
+        if reason is None and (waiting := ingest.leftovers()) and (
+                moved := import_with_progress(lambda p: ingest.relocate(s, p), len(waiting), "Премествам")):
+            st.toast(f"{count(moved, 'PDF е преместен', 'PDF-а са преместени')} в {INVOICES_DIR}",
+                     icon=":material/drive_file_move:", duration="long")
+        if old := ingest.outdated(s):  # нова версия на апа знае повече за старите фактури
+            import_with_progress(lambda p: ingest.read_again(s, p, old), len(old), "Прочитам наново")
+        fresh, gone = ingest.unread(s)
+        results = import_with_progress(lambda p: ingest.scan(s, p), len(fresh)) if fresh or gone else []
+        lost = ingest.without_pdf(s)
+    except OSError as exc:
+        return f"Папката `{INVOICES_DIR}` не се чете: {exc.strerror or exc}"
+    if results := [r for r in results if r.status != ingest.KNOWN]:
         st.session_state["last_import"] = results
         new = sum(r.status == ingest.NEW for r in results)
         skipped = f", {count(len(results) - new, 'пропусната', 'пропуснати')}" if new < len(results) else ""
-        st.toast(f"От inbox: {count(new, 'нова фактура', 'нови фактури')}{skipped}", icon=":material/inbox:")
+        st.toast(f"От папката: {count(new, 'нова фактура', 'нови фактури')}{skipped}", icon=":material/folder_open:")
+    if reason:
+        stay = "" if INVOICES_DIR == OLD_ARCHIVE_DIR else f" Дотогава фактурите са в `{OLD_ARCHIVE_DIR}`."
+        return f"Апът не може да пише в `{INVOICES_DIR}`: {reason}.{stay}"
+    if lost and len(lost) == len(documents()):
+        return f"В `{INVOICES_DIR}` няма нито един от {len(lost)} PDF-а. Закачен ли е дискът?"
+    st.session_state["lost_pdfs"] = [d["number"] for d in lost]
+    return None
+
+
+def upload_folder() -> Path:
+    """Където отиват качените файлове: старото място, докато в новото не може да се пише."""
+    if library.problem() is None:
+        return INVOICES_DIR
+    OLD_ARCHIVE_DIR.mkdir(parents=True, exist_ok=True)
+    return OLD_ARCHIVE_DIR
 
 
 # ---------- HTML ----------
@@ -272,9 +332,12 @@ def filters(book: ledger.Ledger, *, apartments: bool = True,
 
 
 def recurring_label(service: str, prop: str | None, month: str) -> str:
-    """„Интернет 75 Mbps“ за един апартамент; само „Интернет“, когато са събрани няколко."""
-    mine = [r for r in store().recurring() if r["service"] == service and r["property"] == prop]
-    return insights.recurring_name(ledger.tariff_for(mine, month)[0]) if mine else service_name(service)
+    """„Интернет 75 Mbps“ и „Телефон A1“; само „Интернет“, когато са събрани няколко апартамента."""
+    mine = [r for r in store().recurring() if r["service"] == service and prop in (None, r["property"])]
+    if len(owners := {r["property"] for r in mine}) != 1:
+        return service_name(service)
+    operator = contracts.operator_in(store().contracts(), service, *owners, month)
+    return insights.recurring_name(ledger.tariff_for(mine, month)[0], operator)
 
 
 def pair_name(prop: str, service: str, names: dict[str, str], only: str | None = None) -> str:

@@ -3,11 +3,12 @@ from __future__ import annotations
 
 import calendar
 import re
-from datetime import date
+from datetime import date, timedelta
 
 from .common import ANNUAL, CREDIT_NOTE, DEBIT_NOTE, INVOICE, Bill, ParseError, bg_number, find, to_date, validate
 
 PROVIDER = "toplofikacia"
+VERSION = 2  # 2: и срокът за отстъпката
 DATE = r"(\d{2}\.\d{2}\.\d{4})"
 AMT = r"(-?[\d.]+,\d{2})"
 QTY = r"(-?[\d.]+,\d{6})"
@@ -80,10 +81,17 @@ def _parse_monthly(text: str) -> Bill:
     details["degree_days"] = bg_number(days.group(1)) if days else None
     details["hot_water_m3"] = bg_number(water.group(1)) if water else None
 
+    # „получавате 3% отстъпка …, в случай, че заплатите до 30 дни от датата на издаване“: по-рано от срока за плащане
+    issued = _issue_date(text)
+    offer = find(r"(\d+) ?% отстъпка[^*]*?до (\d+) дни\s+от\s+датата\s+на\s+издаване", text)
+    if offer:
+        details["discount"] = {"percent": int(offer.group(1)),
+                               "until": (issued + timedelta(days=int(offer.group(2)))).isoformat()}
+
     bill = Bill(
         provider=PROVIDER, doc_type=INVOICE, number=head.group(1),
         account=_account(text), address=_address(text),
-        issue_date=_issue_date(text), due_date=to_date(due.group(1)) if due else None,
+        issue_date=issued, due_date=to_date(due.group(1)) if due else None,
         period_start=to_date(period.group(1)), period_end=to_date(period.group(2)),
         currency=_currency(text), net=bg_number(tax.group(1)), vat=bg_number(tax.group(2)),
         total=bg_number(find(rf"ВСИЧКО по фактура:\s+{AMT}", text, "всичко по фактура").group(1)),

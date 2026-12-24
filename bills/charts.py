@@ -9,6 +9,7 @@ import plotly.graph_objects as go
 
 from . import months as mm
 from .config import SERVICES
+from .phone import Payment
 from .theme import Tokens
 from .ui import NBSP, eur, is_phone, num
 
@@ -230,6 +231,51 @@ def bars(t: Tokens, months: list[str], series: list[tuple[str, dict[str, float],
                            font=dict(color=t.ink, size=14))
     highest = max([*totals.values(), *(line[1].values() if line else [])]) or 1
     fig.update_yaxes(range=[min(0, *totals.values()) * 1.2, highest * 1.18])
+    return fig
+
+
+def payments(t: Tokens, paid: dict[str, Payment], marks: dict[str, str], *, height: int = 300) -> go.Figure:
+    """Телефонът по месеци: колко е по договор, колко е платено отгоре и кои месеци още не са въведени.
+
+    marks: месец -> операторът, с когото започва нов договор.
+    """
+    months = mm.span(min(paid), max(paid))
+    fig = _base(t, months, height, legend=True, suffix=f"{NBSP}€")
+    known = {m: p for m, p in paid.items() if p.source in ("manual", "excel")}
+    top = max(p.amount for p in paid.values()) or 1.0
+    width = _bar_width(len(months))
+
+    def bar(name: str, values: dict[str, float], marker: dict) -> None:
+        if any(values.values()):
+            fig.add_bar(name=name, x=_names(months), y=[values.get(m) or None for m in months], width=width,
+                        marker=marker, hoverinfo="skip")
+
+    base = {m: p.amount - p.extra for m, p in known.items()}
+    bar("Платено", base, dict(color=t.fixed, line=_gap(t, months, [base.get(m) for m in months], top)))
+    bar("Над договора", {m: p.extra for m, p in known.items()}, dict(color=t.ink))
+    bar("Не е въведено", {m: p.amount for m, p in paid.items() if m not in known}, _hatched(t.fixed))
+
+    def told(m: str) -> str:
+        if m not in paid:
+            return "няма данни"
+        p = paid[m]
+        what = {"manual": "платено", "excel": "от стария Excel"}.get(p.source, "по договор, още не е въведено")
+        return f"<b>{eur(p.amount)}</b>  {what}" + (f"<br><b>{eur(p.extra)}</b>  над договора" if p.extra >= 0.01 else "")
+
+    fig.add_scatter(x=_names(months), y=[paid[m].amount if m in paid else 0 for m in months], mode="markers",
+                    marker=dict(size=1, opacity=0), showlegend=False, customdata=[told(m) for m in months],
+                    hovertemplate="%{customdata}<extra></extra>")
+    highest = max(paid, key=lambda m: (paid[m].amount, m))
+    for m in {highest, max(paid)}:
+        fig.add_annotation(x=mm.label(m, full=True), y=paid[m].amount, text=f"<b>{num(paid[m].amount)}</b>",
+                           showarrow=False, yshift=12, font=dict(color=t.ink, size=14))
+    for m, operator in marks.items():
+        at = months.index(m) - 0.5
+        left = at < len(months) * 0.7
+        fig.add_vline(x=at, line=dict(color=t.axis, width=1))
+        fig.add_annotation(x=at, y=1, yref="paper", text=operator, showarrow=False, yanchor="top", align="left",
+                           xanchor="left" if left else "right", xshift=6 if left else -6, font=dict(color=t.muted, size=13))
+    fig.update_yaxes(range=[0, top * 1.3])
     return fig
 
 
