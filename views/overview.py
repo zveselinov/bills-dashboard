@@ -95,9 +95,10 @@ ui.notices(book, months, prop)
 
 # ---------- графиката ----------
 
-missing = ui.missing_invoices(book, months, prop)
-ghosts = [charts.Ghost(g.month, g.service, g.amount, ui.pair_name(g.property, g.service, names, prop)) for g in missing]
-faded = {g.month for g in missing if g.amount is None and not book.is_complete(g.month, prop)}
+absent = ui.without_invoice(book, months, prop)
+ghosts = [charts.Ghost(g.month, g.service, g.amount, ui.pair_name(g.property, g.service, names, prop), g.awaited)
+          for g in absent]
+faded = {g.month for g in absent if g.amount is None and not book.is_complete(g.month, prop)}
 marks: dict[str, str] = {}
 for (p, service), covered in sorted(book.covered.items()):
     start = min(covered)

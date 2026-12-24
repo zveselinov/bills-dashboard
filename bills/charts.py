@@ -25,6 +25,7 @@ class Ghost:
     service: str
     amount: float | None
     name: str  # за подсказката
+    awaited: bool = False  # още не ѝ е дошло времето
 
 
 def stack_group(service: str) -> str:
@@ -144,8 +145,9 @@ def monthly_stack(t: Tokens, df: pd.DataFrame, months: list[str], *, height: int
     # Невидими точки: дават реда „Общо“ в подсказката
     fig.add_scatter(
         x=_names(months), y=tops, mode="markers", marker=dict(size=1, opacity=0), showlegend=False, name="Общо",
-        customdata=[[eur(totals[m]), "".join(f"<br><b>{f'около {eur(g.amount)}' if g.amount else '?'}</b>  {g.name}, липсва"
-                                             for g in missing.get(m, ()))] for m in months],
+        customdata=[[eur(totals[m]), "".join(f"<br><b>{f'около {eur(g.amount)}' if g.amount else '?'}</b>  {g.name}, "
+                                             f"{'чака се' if g.awaited else 'липсва'}" for g in missing.get(m, ()))]
+                    for m in months],
         hovertemplate="<b>%{customdata[0]}</b>  Общо%{customdata[1]}<extra></extra>",
     )
     fig.update_traces(selected_marker_opacity=1, unselected_marker_opacity=1, selector=dict(type="bar"))
@@ -155,17 +157,25 @@ def monthly_stack(t: Tokens, df: pd.DataFrame, months: list[str], *, height: int
     for m in labelled:
         fig.add_annotation(x=mm.label(m, full=True), y=tops[m], text=f"<b>{num(totals[m], 0)}{NBSP}€</b>",
                            showarrow=False, yshift=12, font=dict(color=t.ink, size=14))
-    notes = sorted((run[len(run) // 2], service) for service in dict.fromkeys(g.service for g in ghosts)
-                   for run in _runs([g.month for g in ghosts if g.service == service]))
+    absent = [g for g in ghosts if not g.awaited]
+    apart = "<br>" if narrow or is_phone() else " "
+    notes: dict[str, list[str]] = {}  # месец -> какво пише над него
+    for service in dict.fromkeys(g.service for g in absent):
+        for run in _runs([g.month for g in absent if g.service == service]):
+            notes.setdefault(run[len(run) // 2], []).append(f"липсва{apart}{SERVICES[service].lower()}")
+    for m, gs in missing.items():  # между първата и последната сметка за месеца минават две седмици
+        if waiting := [g for g in gs if g.awaited]:
+            notes.setdefault(m, []).append(f"чака се{apart}{SERVICES[waiting[0].service].lower()}" if len(waiting) == 1
+                                           else f"чакат се{apart}{len(waiting)} фактури")
     level, last = 0, -99
-    for middle, service in notes:
+    for middle, texts in sorted(notes.items()):
         at = months.index(middle)
         level = level + 1 if (at - last) / len(months) < 0.14 else 0  # съседните надписи са един над друг
         last = at
         fig.add_annotation(x=mm.label(middle, full=True), y=tops[middle], ax=0, ay=-34 - 20 * level, showarrow=True,
                            arrowhead=0, arrowwidth=1, arrowcolor=t.muted, standoff=3,
                            yshift=22 if middle in labelled else 0, font=dict(color=t.ink, size=13),
-                           text=f"липсва{'<br>' if narrow or is_phone() else ' '}{SERVICES[service].lower()}")
+                           text="<br>".join(texts))
     for m, text in marks.items():
         if m in months[1:]:
             at = months.index(m) - 0.5
@@ -191,16 +201,19 @@ def _reference(fig: go.Figure, t: Tokens, value: float, text: str) -> None:
 
 
 def bars(t: Tokens, months: list[str], series: list[tuple[str, dict[str, float], str]], unit: str, digits: int = 0,
-         *, height: int = 300, line: tuple[str, dict[str, float]] | None = None, label_last: bool = True,
-         ghosts: list[tuple[str, dict[str, float], str]] = (),
-         told: Callable[[str, float], str] | None = None) -> go.Figure:
+         *, height: int = 300, line: tuple[str, dict[str, float]] | None = None, label: Callable[[float], str] | None = None,
+         ghosts: dict[str, float] | None = None, told: Callable[[str], str] | None = None,
+         y_max: float | None = None, roomy: bool = False) -> go.Figure:
     """Количество по месеци: една или няколко части една върху друга, по желание с линия за сравнение.
 
-    ghosts: като series, но за месеците, за които фактурата липсва и количеството се знае само от уреда.
-    told(месец, общо): още един ред в подсказката, например колко е на ден.
+    label: как се пише сборът над колоната; само когато надписите се побират.
+    ghosts: месеци без фактура, за които количеството се знае от уреда.
+    told(месец): още редове в подсказката, например сумата.
+    y_max и roomy (място за легенда, дори да я няма): две графики една до друга са с еднаква скала.
     """
-    fig = _base(t, months, height, legend=len(series) + bool(line) > 1)
-    peak = max((sum(v.get(m) or 0 for _, v, _ in series) for m in months), default=0) or 1.0
+    fig = _base(t, months, height, legend=roomy or len(series) + bool(line) > 1)
+    totals = {m: sum(v.get(m) or 0 for _, v, _ in series) for m in months}
+    peak = y_max or max(totals.values(), default=0) or 1.0
     for name, values, color in series:
         ys = [values.get(m) or None for m in months]
         fig.add_bar(name=name, x=_names(months), y=ys, width=_bar_width(len(months)),
@@ -213,33 +226,30 @@ def bars(t: Tokens, months: list[str], series: list[tuple[str, dict[str, float],
         fig.add_scatter(name=name, x=_names(months), y=ys, mode="lines", line=dict(color=t.ink, width=2, shape="hvh"),
                         customdata=[f"{num(v, digits)}{NBSP}{unit}" if v is not None else "няма данни" for v in ys],
                         hovertemplate="<b>%{customdata}</b>  " + name + "<extra></extra>")
-    totals = {m: sum(v.get(m) or 0 for _, v, _ in series) for m in months}
-    tops = dict(totals)
-    for name, values, color in ghosts:
-        shown = {m: v for m, v in values.items() if m in months}
-        fig.add_bar(name=name, x=_names(months), y=[shown.get(m) for m in months], width=_bar_width(len(months)),
-                    marker=_hatched(color), showlegend=False,
-                    customdata=[f"{num(shown[m], digits)}{NBSP}{unit}" if m in shown else "" for m in months],
-                    hovertemplate="<b>%{customdata}</b>  " + f"{name}, без фактура".lstrip(", ") + "<extra></extra>")
-        for m, v in shown.items():
-            tops[m] += v
-        for run in _runs(list(shown)):
-            middle = run[len(run) // 2]
-            fig.add_annotation(x=mm.label(middle, full=True), y=tops[middle], text="липсва<br>фактура", ax=0, ay=-34,
-                               showarrow=True, arrowhead=0, arrowwidth=1, arrowcolor=t.muted, standoff=3,
-                               font=dict(color=t.ink, size=13))
+    missing = {m: v for m, v in (ghosts or {}).items() if m in months}
+    if missing:
+        fig.add_bar(name="без фактура", x=_names(months), y=[missing.get(m) for m in months],
+                    width=_bar_width(len(months)), marker=_hatched(series[0][2]), showlegend=False,
+                    customdata=[f"{num(missing[m], digits)}{NBSP}{unit}" if m in missing else "" for m in months],
+                    hovertemplate="<b>%{customdata}</b>  по уреда, фактурата липсва<extra></extra>")
+    tops = {m: totals[m] + missing.get(m, 0.0) for m in months}
+    for run in _runs(list(missing)):
+        middle = run[len(run) // 2]
+        fig.add_annotation(x=mm.label(middle, full=True), y=tops[middle], text="липсва<br>фактура", ax=0, ay=-34,
+                           showarrow=True, arrowhead=0, arrowwidth=1, arrowcolor=t.muted, standoff=3,
+                           font=dict(color=t.ink, size=13))
+    known = [m for m in months if any(m in v for _, v, _ in series)]
     if told:  # невидими точки, само за подсказката
-        known = [any(m in v for _, v, _ in series) for m in months]
-        fig.add_scatter(x=_names(months), y=[totals[m] if k else None for m, k in zip(months, known)], mode="markers",
+        fig.add_scatter(x=_names(months), y=[totals[m] if m in known else None for m in months], mode="markers",
                         marker=dict(size=1, opacity=0), showlegend=False, name="",
-                        customdata=[told(m, totals[m]) if k else "" for m, k in zip(months, known)],
+                        customdata=[told(m) if m in known else "" for m in months],
                         hovertemplate="%{customdata}<extra></extra>")
-    last = next((m for m in reversed(months) if any(m in v for _, v, _ in series)), None)
-    if label_last and last:
-        fig.add_annotation(x=mm.label(last, full=True), y=max(totals[last], 0),
-                           text=f"<b>{num(totals[last], digits)}</b>", showarrow=False, yshift=12,
-                           font=dict(color=t.ink, size=14))
-    highest = max([*tops.values(), *(line[1].values() if line else [])]) or 1
+    if label and len(months) <= (12 if is_phone() else 14):
+        for m in known:
+            if m not in missing:
+                fig.add_annotation(x=mm.label(m, full=True), y=max(totals[m], 0), text=f"<b>{label(totals[m])}</b>",
+                                   showarrow=False, yshift=12, font=dict(color=t.ink, size=11 if is_phone() else 13))
+    highest = y_max or max([*tops.values(), *(line[1].values() if line else [])], default=0) or 1
     fig.update_yaxes(range=[min(0, *totals.values()) * 1.2, highest * 1.18])
     return fig
 

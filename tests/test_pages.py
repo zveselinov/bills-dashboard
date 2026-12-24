@@ -17,7 +17,7 @@ from bills.store import Store
 
 APP = str(Path(__file__).resolve().parent.parent / "app.py")
 PAGES = ("views/overview.py", "views/apartments.py", "views/usage.py", "views/invoices.py", "views/phone.py",
-         "views/fixed.py")
+         "views/internet.py", "views/taxes.py", "views/fixed.py")
 SEED = {
     "recurring": [
         {"service": "phone", "amount": 10.0, "per": "month", "valid_from": "2026-01"},
@@ -86,18 +86,69 @@ def test_with_invoices(with_invoices, page, apartment, period):
     open_page(page, apartment=apartment, period=period)
 
 
-def html(app: AppTest) -> str:
-    return " ".join(h.proto.body for h in app.get("html"))
+def html(app) -> str:
+    return " ".join(h.proto.body for h in app.get("html")).replace(ui.NBSP, " ")
 
 
-def test_every_number_says_which_flat_it_is_for(with_invoices):
-    """При „Всички“ страницата показваше само първия апартамент, без да го казва."""
+def cards(app: AppTest) -> dict[str, str]:
+    """заглавие на карта -> какво пише в нея"""
+    return {c.label: html(c) for c in app.get("card")}
+
+
+# ---------- потребление ----------
+
+def test_consumption_is_per_month_and_says_which_flat_it_is_for(with_invoices):
+    """Мерките са от фактурите и на месец: „литри на ден“ не може да се сверят с нищо."""
     app = open_page("views/usage.py")
-    shown = html(app)
-    assert "Люлин<b>197 литра на ден</b>" in shown and "Овча купел<b>38 литра на ден</b>" in shown  # 72 m³ / 365, 2 / 52
-    assert "Топлофикация, Люлин" in shown  # парно има само там
-    shown = html(open_page("views/usage.py", apartment="Овча купел"))
-    assert "Вода, Овча купел" in shown and "38 литра</b>" in shown and "Топлофикация" not in shown
+    shown = cards(app)
+    assert "Средно на месец<b>6 m³</b>" in shown["Люлин, m³"] and "Ноември 2026<b>6 m³</b>" in shown["Люлин, m³"]
+    assert "Общо за 2 месеца<b>2 m³</b>" in shown["Овча купел, m³"]
+    assert "Топлофикация, Люлин" in html(app) and "на ден" not in html(app) and "литра" not in html(app)
+    app = open_page("views/usage.py", apartment="Овча купел")
+    assert "Вода, Овча купел" in html(app) and "Топлофикация" not in html(app)
+    assert "Общо за 2 месеца<b>2 m³</b>" in cards(app)["По месеци, m³"]
+
+
+def test_last_invoice_is_shown_next_to_the_chart(with_invoices):
+    """Показанията от фактурата: с тях числото от графиката се сверява на място."""
+    shown = cards(open_page("views/usage.py", apartment="Люлин", period="2026"))
+    assert "№ 0100000027" in shown["По месеци, m³"] and "01.11 – 30.11.2026" in shown["По месеци, m³"]
+    assert "<td>162</td><td>168</td><td>6</td>" in shown["По месеци, m³"]
+    assert "<td>1 000</td><td>1 100</td><td>100</td>" in shown["По месеци, kWh"]
+    assert "<td>Топла вода</td><td>0,100</td>" in shown["По месеци, MWh"]
+
+
+def test_settled_invoice_says_what_counts_for_the_month(home, as_text):
+    """Прогноза от 10 m³ и кредитно известие: на водомера са 9 m³ за двата месеца, общо 18,90 €."""
+    def bill(n, month, m3, since, old, kind, new, new_kind):
+        start, end = mm.bounds(month)
+        return f.voda(f"010000000{n}", start, end, m3, issued=end, due=end, meters=[
+            ("10000001", since or start, old, kind, end, new, new_kind)])
+    texts = [bill(1, "2026-08", 10, None, 100, "реален", 110, "изчислен"),
+             bill(2, "2026-09", -1, date(2026, 8, 1), 100, "реален", 109, "реален")]
+    ingest.ingest_many(Store(), [(f"{i}.pdf", t.encode()) for i, t in enumerate(texts)])
+    app = open_page("views/usage.py")
+    assert "<td>Вече платени по прогноза</td><td></td><td></td><td>−10</td>" in cards(app)["По месеци, m³"]
+    (note,) = [c.value.replace(ui.NBSP, " ") for c in app.caption if "След изравняването" in c.value]
+    assert note == f"След изравняването за септември 2026 в сметките влизат {ui.num(18.9 * 30 / 61)} €."
+
+
+def test_month_without_an_invoice_counts_with_what_the_meter_says(with_invoices):
+    shown = cards(open_page("views/usage.py", apartment="Люлин", period="2026"))["По месеци, m³"]
+    assert "Общо за 11 месеца<b>66 m³</b>" in shown and "без липсващата фактура" in shown
+    assert "Средно на месец<b>6 m³</b><small>12,60 €" in shown  # средната сума е само от месеците, за които я има
+
+
+# ---------- липсващи фактури ----------
+
+def test_missing_invoice_is_marked_and_named(with_invoices):
+    app = open_page("views/invoices.py")
+    assert any("Липсва 1 фактура" in m.value for m in app.markdown)
+    assert "февруари 2026: липсва Вода, Люлин" in cards(app)["Има ли липсваща фактура?"]
+    app.text_input(key="amount_invoices_water_lyulin_2026-02").set_value("12,60").run()
+    app.button(key="save_invoices_water_lyulin_2026-02").click().run()
+    assert not app.exception and any("Няма липсващи фактури" in m.value for m in app.markdown)
+    assert "липсва Вода" not in cards(app)["Има ли липсваща фактура?"]
 
 
 def test_choice_of_flat_follows_to_the_next_page(with_invoices):
@@ -120,8 +171,8 @@ def test_unusual_consumption_is_on_the_dashboard(with_invoices):
         "0100000099", date(2026, 12, 1), date(2026, 12, 31), 31, issued=date(2026, 12, 31), due=date(2027, 1, 20),
         meters=[("10000001", date(2026, 12, 1), 168, "реален", date(2026, 12, 31), 199, "реален")]).encode())])
     app = open_page(PAGES[0])
-    (warning,) = [w.value for w in app.warning if "обичайно" in w.value]
-    assert "Вода, Люлин" in warning and "1 000 литра" in warning.replace(ui.NBSP, " ") and "обичайно 196" in warning
+    (warning,) = [w.value.replace(ui.NBSP, " ") for w in app.warning if "обикновено" in w.value]
+    assert "Вода, Люлин" in warning and "през декември 2026 са 31 m³, а обикновено са около 6,1 m³" in warning
 
 
 def test_overview_tells_what_is_missing(with_invoices):
@@ -308,6 +359,18 @@ def test_phone_page_has_no_years_before_the_contract(with_invoices):
     assert not any("2025" in c.value for c in app.caption)
 
 
+def test_phone_total_is_for_all_the_years(with_invoices):
+    """По договор 10 на месец от януари 2026, а за 2025 е въведен само юли. Предплатен бъдещ месец още не е „до момента“."""
+    this_month = mm.of(date.today())
+    Store().set_overrides({("phone", "common", "2026-03"): 25.0, ("phone", "common", "2025-07"): 7.5,
+                           ("phone", "common", mm.add(this_month, 2)): 99.0})
+    Store().save_contract("phone", "common", "Yettel", date(2026, 1, 10), date(2028, 1, 9))
+    app = open_page("views/phone.py")
+    total = 7.5 + 10.0 * len(mm.span("2026-01", this_month)) + 15
+    assert f'aria-label="{ui.num(total)} € общо до момента"'.replace(ui.NBSP, " ") in html(app)
+    assert f"Общо до момента {ui.num(total)} €".replace(ui.NBSP, " ") in html(app) and "За 2025<b>7,50 €</b>" in html(app)
+
+
 def test_phone_month_is_written_from_the_dashboard(with_invoices):
     app = open_page(PAGES[0])
     month = mm.of(date.today())
@@ -344,3 +407,95 @@ def test_new_contract_from_the_window(with_invoices):
     assert (contract["operator"], contract["signed"], contract["expires"]) == ("Yettel", today, mm.later(today, 24))
     prices = [(r["amount"], r["valid_from"]) for r in Store().recurring() if r["service"] == "phone"]
     assert prices == [(10.0, "2026-01"), (12.5, mm.of(today))]
+
+
+# ---------- интернет ----------
+
+def total_of(app: AppTest) -> str:
+    """Числото на брояча горе."""
+    return html(app).split('aria-label="')[1].split('"')[0]
+
+
+def test_internet_fields_are_edited_in_place(with_invoices):
+    app = open_page("views/internet.py")
+    assert total_of(app) == "120,00 € на година" and app.text_input(key="price_internet_lyulin_0").value == "60,00"
+    assert app.button(key="save_internet_lyulin_0").disabled  # още няма какво да се записва
+    app.text_input(key="price_internet_lyulin_0").set_value("72").run()
+    app.text_input(key="speed_internet_lyulin_0").set_value("300").run()
+    assert any("Поправя цената, въведена от януари 2026" in c.value for c in app.caption)
+    app.button(key="save_internet_lyulin_0").click().run()
+    assert not app.exception and total_of(app) == "132,00 € на година"
+    mine = [(r["amount"], r["speed_mbps"], r["valid_from"]) for r in Store().recurring()
+            if (r["service"], r["property"]) == ("internet", "lyulin")]
+    assert mine == [(72.0, 300.0, "2026-01")]
+
+
+def test_new_internet_price_keeps_the_old_months(with_invoices):
+    app = open_page("views/internet.py")
+    app.text_input(key="price_internet_ovcha_kupel_0").set_value("84,00").run()
+    app.selectbox(key="since_internet_ovcha_kupel_0").set_value("2026-12").run()
+    app.selectbox(key="operator_internet_ovcha_kupel_0").set_value("Vivacom").run()
+    app.date_input(key="expires_internet_ovcha_kupel_0").set_value(date(2027, 11, 30)).run()
+    app.button(key="save_internet_ovcha_kupel_0").click().run()
+    assert not app.exception
+    assert [(r["amount"], r["valid_from"]) for r in Store().recurring() if r["property"] == "ovcha_kupel"] == [
+        (60.0, "2026-10"), (84.0, "2026-12")]
+    (contract,) = Store().contracts()
+    assert (contract["service"], contract["operator"], contract["expires"]) == ("internet", "Vivacom", date(2027, 11, 30))
+
+
+# ---------- данъци ----------
+
+def field(item: int, year: int, version: int = 0) -> str:
+    return f"tax_{Store().taxes()[item]['id']}_{year}_{version}"
+
+
+def test_taxes_are_summed_while_typing_and_saved_with_the_button(with_invoices):
+    Store().load_seed(config.SEED_FILE)
+    Store().save_tax_item("Кола", "1234А1", "common")
+    app, year = open_page("views/taxes.py"), date.today().year
+    assert total_of(app) == f"40,00 € за {year}"
+    app.text_input(key=field(1, year)).set_value("19,5").run()
+    app.text_input(key=field(0, year)).set_value("41").run()
+    assert "<span class='b-strong'>60,50</span>" in html(app)  # общото още преди „Запази“
+    assert Store().taxes()[1]["amounts"] == {} and any("Незапазено: Жилище" in c.value for c in app.caption)
+    app.button(key="taxes_save").click().run()
+    assert not app.exception and total_of(app) == f"60,50 € за {year}"
+    assert [i["amounts"] for i in Store().taxes()] == [{year: 41.0}, {year: 19.5}]
+    app.text_input(key=field(1, year, 1)).set_value("").run()  # изтритата сума вече не се брои
+    app.button(key="taxes_save").click().run()
+    assert total_of(app) == f"41,00 € за {year}" and Store().taxes()[1]["amounts"] == {}
+
+
+def test_wrong_tax_is_not_saved(with_invoices):
+    app, year = open_page("views/taxes.py"), date.today().year
+    app.text_input(key=field(0, year)).set_value("много").run()
+    assert app.button(key="taxes_save").disabled and any("„много“ не е сума" in m.value for m in app.markdown)
+    app.button(key="taxes_cancel").click().run()
+    assert app.text_input(key=field(0, year, 1)).value == "40,00"
+
+
+def test_taxed_object_is_added_changed_and_removed(with_invoices):
+    app, year = open_page("views/taxes.py"), date.today().year
+    next(b for b in app.button if b.label == "Добави обект").click().run()
+    app.text_input(key="tax_label_new").set_value("Гараж").run()
+    app.text_input(key="tax_amount_new").set_value("3,20").run()
+    app.button(key="tax_save_new").click().run()
+    assert not app.exception and [(i["label"], i["amounts"]) for i in Store().taxes()] == [
+        ("Жилище", {2026: 40.0}), ("Гараж", {year: 3.2})]
+    garage = Store().taxes()[1]["id"]
+    app.button(key=f"tax_edit_{garage}").click().run()
+    app.selectbox(key=f"tax_property_{garage}").set_value("ovcha_kupel").run()
+    app.button(key=f"tax_save_{garage}").click().run()
+    assert (Store().taxes()[1]["property"], Store().taxes()[1]["amounts"]) == ("ovcha_kupel", {year: 3.2})
+    app.button(key=f"tax_edit_{garage}").click().run()
+    app.button(key=f"tax_drop_{garage}").click().run()
+    assert not app.exception and [i["label"] for i in Store().taxes()] == ["Жилище"]
+
+
+def test_fixed_costs_lead_to_the_page_where_they_are_edited(with_invoices):
+    app = open_page("views/fixed.py")
+    shown = cards(app)["На месец и на година"]
+    assert "Интернет 100 Mbps" in shown and "Данъци" in shown and "Жилище" not in shown
+    app.button(key="open_lyulin_tax").click().run()
+    assert not app.exception and app.title[0].value == "Данъци"

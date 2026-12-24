@@ -1,4 +1,4 @@
-"""Потребление: колко харчи всеки апартамент по месеци и на ден. Мерките са от уредите, цените са в евро с ДДС."""
+"""Потребление: колко харчи всеки апартамент по месеци, в мерките от фактурите. Цените са в евро с ДДС."""
 from __future__ import annotations
 
 from collections import defaultdict
@@ -27,18 +27,20 @@ class Electricity:
 
 @dataclass
 class Water:
-    used: Series = field(default_factory=lambda: defaultdict(float))  # m³ през водомерите на апартамента
+    used: Series = field(default_factory=lambda: defaultdict(float))  # m³ през всички водомери на апартамента
+    hot: Series = field(default_factory=lambda: defaultdict(float))   # от тях през водомера за топлата, ако се знае кой е
+    billed: Series = field(default_factory=lambda: defaultdict(float))  # колко пише във фактурата, преди да се изравни
     days: Series = field(default_factory=lambda: defaultdict(float))
-    missing: Series = field(default_factory=dict)                     # същото за месеците, за които няма фактура
+    missing: Series = field(default_factory=dict)                     # m³ за месеците, за които няма фактура
     forecast: set[str] = field(default_factory=set)                   # още няма реален отчет, m³ са от фактурата
     known_on: dict[str, date] = field(default_factory=dict)           # месец -> реалният отчет, от който се знае
 
 
 @dataclass
 class Heating:
-    heating: Series = field(default_factory=lambda: defaultdict(float))    # kWh за отопление
-    hot_water: Series = field(default_factory=lambda: defaultdict(float))  # kWh за топла вода
-    undivided: Series = field(default_factory=lambda: defaultdict(float))  # kWh, за които няма разбивка
+    heating: Series = field(default_factory=lambda: defaultdict(float))    # MWh за отопление
+    hot_water: Series = field(default_factory=lambda: defaultdict(float))  # MWh за топла вода
+    undivided: Series = field(default_factory=lambda: defaultdict(float))  # MWh, за които няма разбивка
     billed: Series = field(default_factory=lambda: defaultdict(float))     # € по прогнозни фактури
     actual: Series = field(default_factory=lambda: defaultdict(float))     # € след изравняване
     reconciled: set[str] = field(default_factory=set)                      # месеци с изравнителна
@@ -49,50 +51,12 @@ class Heating:
     fees: Series = field(default_factory=lambda: defaultdict(float))       # дялово разпределение
 
 
-@dataclass(frozen=True)
-class Dial:
-    """Показанията на един уред (или на една тарифа) в началото и в края."""
-    name: str
-    first: float
-    last: float
-    start: date  # първият ден, който влиза в разликата
-    end: date
-
-    @property
-    def qty(self) -> float:
-        return self.last - self.first
-
-
-@dataclass(frozen=True)
-class Use:
-    """Колко е изразходвано и за колко дни. Без dials числата са по фактурите, а не по уреда."""
-    qty: float
-    start: date
-    end: date
-    dials: tuple[Dial, ...] = ()
-
-    @property
-    def days(self) -> int:
-        return mm.days(self.start, self.end)
-
-    @property
-    def per_day(self) -> float:
-        return self.qty / self.days
-
-
 def _of(docs: Iterable[dict], service: str, prop: str) -> list[dict]:
     return water.ordered(d for d in docs if d["provider"] == PROVIDER_OF[service] and d["property"] == prop)
 
 
 def _within(docs: list[dict], months: Collection[str]) -> list[dict]:
     return [d for d in docs if set(mm.pieces(d["period_start"], d["period_end"])) & set(months)]
-
-
-def _on_invoices(docs: list[dict]) -> Use | None:
-    """Без показания: количеството по фактурите за дните, за които са."""
-    if not docs:
-        return None
-    return Use(sum(d["consumption"] or 0.0 for d in docs), docs[0]["period_start"], docs[-1]["period_end"])
 
 
 # ---------- ток ----------
@@ -109,41 +73,6 @@ def electricity(docs: list[dict], prop: str) -> Electricity:
     return out
 
 
-def electricity_use(docs: list[dict], prop: str, months: Collection[str]) -> Use | None:
-    """Разликата по електромера от първата до последната фактура за тези месеци.
-
-    Липсваща фактура по средата не пречи, електромерът е отчел и нея. При смяна на електромера има по един ред за всеки.
-    """
-    mine = _within(_of(docs, "electricity", prop), months)
-    runs: list[list[dict]] = []
-    for d in mine:
-        now = d["details"].get("readings") or {}
-        if not (now.get(DAY) and now.get(NIGHT)):
-            return _on_invoices(mine)
-        before = runs[-1][-1] if runs else None
-        same = before and all(now[t][0] >= before["details"]["readings"][t][1] for t in (DAY, NIGHT))
-        if same and mm.days(before["period_end"], d["period_start"]) == 2:  # съседни периоди: показанието трябва да съвпада
-            same = all(now[t][0] == before["details"]["readings"][t][1] for t in (DAY, NIGHT))
-        if same:
-            runs[-1].append(d)
-        else:
-            runs.append([d])
-    dials = tuple(
-        Dial(name, run[0]["details"]["readings"][t][0], run[-1]["details"]["readings"][t][1],
-             run[0]["period_start"], run[-1]["period_end"])
-        for run in runs for t, name in ((DAY, "Дневна"), (NIGHT, "Нощна")))
-    return Use(sum(d.qty for d in dials), mine[0]["period_start"], mine[-1]["period_end"], dials) if mine else None
-
-
-def electricity_year_ago(docs: list[dict], prop: str, months: Collection[str]) -> float | None:
-    """На ден за същите месеци предната година, ако за всички тях има фактури."""
-    mine = _of(docs, "electricity", prop)
-    have = {m for d in mine for m in mm.pieces(d["period_start"], d["period_end"])}
-    before = {mm.add(m, -12) for m in have & set(months)}
-    use = electricity_use(docs, prop, before) if before <= have else None
-    return use.per_day if use else None
-
-
 # ---------- вода ----------
 
 def _own(doc: dict) -> float:
@@ -153,23 +82,43 @@ def _own(doc: dict) -> float:
 
 def water_months(docs: list[dict], prop: str) -> Water:
     """По месеци: истинското потребление за дните на всяка фактура, а не прогнозата в нея."""
-    out, mine = Water(), _of(docs, "water", prop)
+    out, mine, hot = Water(), _of(docs, "water", prop), hot_meter(docs, prop)
     flow = water.Flow(mine)
     for d in mine:
         for month, piece in mm.pieces(d["period_start"], d["period_end"]).items():
-            real = flow.between(water.meters_of(d), *piece) if water.meters_of(d) else None
+            meters, share = water.meters_of(d), mm.days(*piece) / mm.days(d["period_start"], d["period_end"])
+            real = flow.between(meters, *piece) if meters else None
             if real is not None:
                 out.known_on[month] = flow.known_on[piece[1]]
+                warm = flow.between([hot], *piece) if hot in meters else 0.0
             else:
                 out.forecast.add(month)
-                real = _own(d) * mm.days(*piece) / mm.days(d["period_start"], d["period_end"])
+                real = _own(d) * share
+                warm = sum(m["m3"] for m in d["details"]["meters"] if m["meter"] == hot) * share
             out.used[month] += real
+            out.billed[month] += _own(d) * share
+            if hot:
+                out.hot[month] += warm
             out.days[month] += mm.days(*piece)
     for before, after in pairwise(mine):
         hole = before["period_end"] + water.DAY, after["period_start"] - water.DAY
         for month, piece in mm.pieces(*hole).items() if hole[0] <= hole[1] else ():
             if (real := flow.between(water.meters_of(after), *piece)) is not None:
                 out.missing[month] = out.missing.get(month, 0.0) + real
+    return out
+
+
+def monthly(docs: list[dict], service: str, prop: str) -> Series:
+    """месец -> всичко за услугата, в мярката от фактурата."""
+    if service == "electricity":
+        power = electricity(docs, prop)
+        return {m: v + power.night[m] for m, v in power.day.items()}
+    if service == "water":
+        return dict(water_months(docs, prop).used)
+    heat, out = heating(docs, prop), {}
+    for part in (heat.heating, heat.hot_water, heat.undivided):
+        for month, mwh in part.items():
+            out[month] = out.get(month, 0.0) + mwh
     return out
 
 
@@ -191,36 +140,6 @@ def hot_meter(docs: list[dict], prop: str) -> str | None:
     return best if clear else None
 
 
-def water_use(docs: list[dict], prop: str, months: Collection[str]) -> Use | None:
-    """Разликата между първия и последния реален отчет в периода, за всеки водомер."""
-    mine, hot = _of(docs, "water", prop), hot_meter(docs, prop)
-    shown = _within(mine, months)
-    if not shown:
-        return None
-    first, last = shown[0]["period_start"] - water.DAY, shown[-1]["period_end"]
-    dials = []
-    for meter, values in water.real_readings(mine).items():
-        until = [day for day in values if day <= last]
-        inside = [day for day in until if day >= first]
-        points = inside if len(inside) > 1 else until[-2:]  # само един отчет в периода: от предишния до него
-        if len(points) > 1 and points[-1] > first:
-            kind = "" if hot is None else "Топла, " if meter == hot else "Студена, "
-            dials.append(Dial(f"{kind}…{meter[-4:]}", values[points[0]], values[points[-1]], points[0] + water.DAY,
-                              points[-1]))
-    if not dials:
-        return Use(sum(map(_own, shown)), shown[0]["period_start"], shown[-1]["period_end"])
-    return Use(sum(d.qty for d in dials), min(d.start for d in dials), max(d.end for d in dials), tuple(dials))
-
-
-def water_year_ago(docs: list[dict], prop: str, use: Use) -> float | None:
-    """На ден за същите дни предната година."""
-    mine = _of(docs, "water", prop)
-    start, end = mm.later(use.start, -12), mm.later(use.end, -12)
-    meters = {m for d in mine if d["period_end"] >= start and d["period_start"] <= end for m in water.meters_of(d)}
-    qty = water.Flow(mine).between(meters, start, end) if meters else None
-    return None if qty is None else qty / mm.days(start, end)
-
-
 # ---------- парно ----------
 
 def heating(docs: list[dict], prop: str) -> Heating:
@@ -237,12 +156,12 @@ def heating(docs: list[dict], prop: str) -> Heating:
                 out.reconciled.add(part.month)
                 out.actual[part.month] += part.amount * rate
                 if part.hot_water_mwh is None:
-                    out.undivided[part.month] += 1000 * part.mwh
+                    out.undivided[part.month] += part.mwh
                     out.undivided_cost[part.month] += part.amount * rate
                     continue
                 hot = part.hot_water_mwh / part.mwh if part.mwh else 0.0
-                out.hot_water[part.month] += 1000 * part.hot_water_mwh
-                out.heating[part.month] += 1000 * (part.mwh - part.hot_water_mwh)
+                out.hot_water[part.month] += part.hot_water_mwh
+                out.heating[part.month] += part.mwh - part.hot_water_mwh
                 out.hot_water_cost[part.month] += part.amount * rate * hot
                 out.heating_cost[part.month] += part.amount * rate * (1 - hot)
             for c in det["credited"]:
@@ -257,8 +176,8 @@ def heating(docs: list[dict], prop: str) -> Heating:
         rooms = sum(det.get(f"{k}_mwh") or 0.0 for k in ("heating", "building", "common"))
         price = prices.of(d).get("", 0.0)
         for month, share in shares.items():
-            out.hot_water[month] += 1000 * share * hot
-            out.heating[month] += 1000 * share * rooms
+            out.hot_water[month] += share * hot
+            out.heating[month] += share * rooms
             out.hot_water_cost[month] += share * hot * price
             out.heating_cost[month] += share * rooms * price
             out.fees[month] += share * (d["total_eur"] - (hot + rooms) * price)
@@ -269,22 +188,18 @@ def heating(docs: list[dict], prop: str) -> Heating:
 class HotWater:
     """Колко струва да се затопли водата, в месеците, за които Топлофикация дава и кубиците."""
     m3: float
-    kwh: float
-    price: float  # € за kWh
+    cost: float  # €
 
     @property
     def per_m3(self) -> float:
-        return self.kwh / self.m3 * self.price
+        return self.cost / self.m3
 
 
 def hot_water(docs: list[dict], prop: str, months: Collection[str]) -> HotWater | None:
-    known = [d for d in _within(_of(docs, "heating", prop), months)
+    known = [d["details"] | {"price": prices.of(d)[""]} for d in _within(_of(docs, "heating", prop), months)
              if d["doc_type"] == INVOICE and d["details"].get("hot_water_m3") and d["details"].get("price_mwh")]
-    if not known:
-        return None
-    kwh = sum(1000 * d["details"]["hot_water_mwh"] for d in known)
-    cost = sum(d["details"]["hot_water_mwh"] * prices.of(d)[""] for d in known)
-    return HotWater(sum(d["details"]["hot_water_m3"] for d in known), kwh, cost / kwh) if kwh else None
+    cost = sum(d["hot_water_mwh"] * d["price"] for d in known)
+    return HotWater(sum(d["hot_water_m3"] for d in known), cost) if cost else None
 
 
 # ---------- цени ----------
@@ -302,4 +217,75 @@ def price_months(docs: list[dict], service: str, props: Collection[str]) -> dict
     out: dict[str, Series] = {}
     for (part, month), (_, price) in sorted(best.items()):
         out.setdefault(part, {})[month] = price
+    return out
+
+
+# ---------- последната фактура, както е на хартията ----------
+
+@dataclass(frozen=True)
+class Line:
+    """Ред от фактурата: показанията на уреда, ако ги има, и количеството."""
+    name: str
+    qty: float | None = None     # в мярката на услугата; None: само пари
+    old: float | None = None
+    new: float | None = None
+    amount: float | None = None  # € с ДДС
+
+
+def last_invoice(docs: list[dict], service: str, prop: str, months: Collection[str]) -> dict | None:
+    """Последната фактура за периода. При парното известията и годишната изравнителна са поправки, а не месец."""
+    mine = [d for d in _within(_of(docs, service, prop), months) if service != "heating" or d["doc_type"] == INVOICE]
+    return max(mine, key=lambda d: d["period_end"], default=None)
+
+
+def lines(doc: dict, hot: str | None = None) -> list[Line]:
+    """Редовете на една фактура. Сборът на количествата е точно количеството по нея. hot: виж hot_meter()."""
+    details = doc["details"]
+    if doc["provider"] == "electrohold":
+        dials = details.get("readings") or {}
+        return [Line(name, details[f"{t}_kwh"], *(dials.get(t) or (None, None)))
+                for t, name in ((DAY, "Дневна"), (NIGHT, "Нощна"))]
+    if doc["provider"] == "sofiyska_voda":
+        return _water_lines(doc, hot)
+    price = prices.of(doc).get("", 0.0)
+    kinds = (("heating", "Отопление на имота"), ("building", "Сградна инсталация"), ("common", "Общи части"),
+             ("hot_water", "Топла вода"))
+    out = [Line(name, mwh, amount=mwh * price) for kind, name in kinds if (mwh := details.get(f"{kind}_mwh"))]
+    rest = doc["total_eur"] - sum(line.amount for line in out)
+    return [*out, Line("Дялово разпределение", amount=rest)] if abs(rest) >= 0.005 else out
+
+
+def _dial(meter: str, hot: str | None) -> str:
+    """Как се казва водомерът: „Студена“, „Топла“ или последните цифри от номера, ако не се знае кой какъв е."""
+    return f"Водомер …{meter[-4:]}" if hot is None else "Топла" if meter == hot else "Студена"
+
+
+def readings(docs: list[dict], service: str, prop: str) -> dict[str, Series]:
+    """уред -> месец -> показанието в края на фактурата, само истинските отчети. Сверява се с уреда вкъщи."""
+    out: dict[str, Series] = {}
+    hot = hot_meter(docs, prop) if service == "water" else None
+    for d in _of(docs, service, prop):
+        month = max(mm.pieces(d["period_start"], d["period_end"]))
+        if service == "water":
+            known = {_dial(m["meter"], hot): m["to_value"] for m in d["details"]["meters"] if m["to_kind"] == "real"}
+        else:
+            dials = d["details"].get("readings") or {}
+            known = {name: dials[t][1] for t, name in ((DAY, "Дневна"), (NIGHT, "Нощна")) if dials.get(t)}
+        for name, value in known.items():
+            out.setdefault(name, {})[month] = value
+    return dict(sorted(out.items(), key=lambda kv: kv[0] in ("Топла", "Нощна")))
+
+
+def _water_lines(doc: dict, hot: str | None) -> list[Line]:
+    dials: dict[str, tuple[float, float, float]] = {}  # при смяна на цената един водомер е на два реда
+    for m in doc["details"]["meters"]:
+        first, _, used = dials.get(m["meter"], (m["from_value"], 0.0, 0.0))
+        dials[m["meter"]] = first, m["to_value"], used + m["m3"]
+
+    order = sorted(dials, key=lambda meter: meter == hot)
+    out = [Line(_dial(meter, hot), dials[meter][2], *dials[meter][:2]) for meter in order]
+    if out and abs(billed := _own(doc) - sum(line.qty for line in out)) >= 0.05:  # реален отчет след прогнозни фактури
+        out.append(Line("Вече платени по прогноза", billed))
+    if abs(doc["details"]["share_m3"]) >= 0.005:
+        out.append(Line("Дял от общото за входа", doc["details"]["share_m3"]))
     return out

@@ -7,9 +7,9 @@ from html import escape
 import pandas as pd
 import streamlit as st
 
-from bills import export, gaps, ingest, library, panels, theme, ui, water
+from bills import coverage, export, gaps, ingest, library, panels, theme, ui, water
 from bills import months as mm
-from bills.config import COMMON, DOC_TYPES, INVOICES_DIR, METERED, PROVIDERS, SERVICES, TRASH
+from bills.config import COMMON, DOC_TYPES, INVOICES_DIR, PROVIDERS, SERVICES, TRASH
 from bills.pdf import ANNUAL
 from bills.ui import day, eur, num
 
@@ -98,48 +98,26 @@ if not docs:
     st.info("Още няма фактури.")
     st.stop()
 
-# ---------- покритие ----------
+# ---------- има ли липсваща фактура ----------
 
 today = date.today()
-coming = gaps.expected(book, docs, today)
-awaited = {(e.property, e.service, e.month): e for e in coming}
-with st.card("Кои месеци имат фактура", caption="Плътно: има фактура. Бледо: сумата е от Excel или вписана на ръка. "
-             "Червена рамка: липсва. Пунктир: още се чака."):
-    first = min(min(c) for c in book.covered.values() if c)
-    months = mm.span(first, max([book.months[-1], *(e.month for e in coming)]))
-    by_hand = {(r.property, r.service, r.month)
-               for r in book.rows[book.rows["source"].isin(["excel", "manual"])].itertuples()}
-    cells = "<span></span>" + "".join(
-        f"<em>{m[:4] if m.endswith('-01') or i == 0 else ''}</em>" for i, m in enumerate(months))
-    for prop in names:
-        for service in METERED:
-            covered = book.covered.get((prop, service))
-            if not covered:
-                continue
-            cells += f"<span>{SERVICES[service]}, {names[prop]}</span>"
-            for m in months:
-                what = f"{SERVICES[service]}, {names[prop]}: {mm.label(m, full=True)}"
-                waiting = awaited.get((prop, service, m))
-                if (prop, service) in book.missing.get(m, []) or (waiting and waiting.late):
-                    cells += f'<i class="gap" title="{what}, липсва"></i>'
-                elif waiting:
-                    cells += f'<i class="wait" title="{what}, очаква се {panels.when(waiting)}"></i>'
-                elif m in covered:
-                    faded = ";opacity:.4" if (prop, service, m) in by_hand else ""
-                    cells += f'<i title="{what}" style="background:{theme.service_color(t, service)}{faded}"></i>'
-                else:
-                    cells += '<i class="no"></i>'
-    ui.html(f'<div class="b-scroll b-latest"><div class="b-cover" style="grid-template-columns:max-content '
-            f'repeat({len(months)},minmax(13px,1fr))">{cells}</div></div>')
-    left, right = st.columns([1.25, 1], gap="medium")
-    with left:
-        if missing := ui.missing_invoices(book, months):
-            st.markdown(f"**{ui.count(len(missing), 'фактура липсва', 'фактури липсват')}**")
-            panels.missing_rows(missing, "invoices", limit=20)
-        else:
-            st.write("Няма липсващи фактури.")
-    with right:
-        panels.expected_table(coming, today)
+if book.covered:
+    coming = gaps.expected(book, docs, today)
+    missing = ui.missing_invoices(book, book.months)
+    found = coverage.flags(missing, coming)
+    with st.card("Има ли липсваща фактура?"):
+        mark = ":red[:material/error:]" if found else ":green[:material/check_circle:]"
+        st.markdown(f"{mark} **{coverage.verdict(found)}.**")
+        ui.html(coverage.grid(t, book, found, coming, names, panels.when) + coverage.legend(t, book))
+        left, right = st.columns([1.25, 1], gap="large")
+        with left:
+            if missing:
+                st.caption("Ако не намираш фактурата, впиши сумата и месецът става пълен.")
+                panels.missing_rows(missing, "invoices", limit=20)
+            else:
+                st.write("Когато някой месец остане без фактура, тук ще пише коя липсва.")
+        with right:
+            panels.expected_table(coming, today)
 
 # ---------- списък ----------
 

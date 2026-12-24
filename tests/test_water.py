@@ -1,4 +1,4 @@
-"""Водата: прогнозните фактури се изравняват по реалния отчет, а литрите на ден са от водомера."""
+"""Водата: прогнозните фактури се изравняват по реалния отчет, а кубиците за месеца са от водомера."""
 import random
 from datetime import date, timedelta
 
@@ -70,27 +70,28 @@ def test_settlement_follows_the_price_of_each_month(store, load):
     assert qty["2025-07"] == pytest.approx(qty["2025-08"]) and paid["2025-08"] == pytest.approx(2 * paid["2025-07"])
 
 
-def test_litres_per_day_are_the_difference_on_the_meter(store, summer):
-    use = usage.water_use(store.documents(), "lyulin", mm.span("2025-06", "2025-09"))
-    assert (use.qty, use.days, use.start, use.end) == (21, 122, D(2025, 6, 1), D(2025, 9, 30))
-    assert [(d.name, d.first, d.last) for d in use.dials] == [("…0001", 100, 121)]
-    used = usage.water_months(store.documents(), "lyulin").used
-    assert sum(used.values()) == pytest.approx(21) and used["2025-08"] == pytest.approx(15 / 92 * 31)
+def test_months_are_the_difference_on_the_meter(store, summer):
+    flow = usage.water_months(store.documents(), "lyulin")
+    assert sum(flow.used.values()) == pytest.approx(21) and flow.used["2025-08"] == pytest.approx(15 / 92 * 31)
+    assert flow.billed == {"2025-06": 6, "2025-07": 10, "2025-08": 10, "2025-09": -5}
 
 
-def test_days_come_from_the_invoice_and_not_from_the_calendar(store, load):
+def test_credit_note_tells_what_was_already_billed(store, summer):
+    """Реалният отчет е за три месеца, а 20 m³ от тях вече са във фактурите по прогноза."""
+    docs = store.documents()
+    last = usage.last_invoice(docs, "water", "lyulin", ["2025-08", "2025-09"])
+    assert [(x.name, x.old, x.new, x.qty) for x in usage.lines(last)] == [
+        ("Водомер …0001", 106, 121, 15), ("Вече платени по прогноза", None, None, -20)]
+    assert usage.readings(docs, "water", "lyulin") == {"Водомер …0001": {"2025-06": 106, "2025-09": 121}}
+
+
+def test_long_invoice_is_divided_by_its_days(store, load):
     """Първа фактура за 05.10 – 25.11: 52 дни, а не двата цели месеца."""
     load(bill(1, D(2026, 10, 5), D(2026, 11, 25), 2,
               ("10000002", D(2026, 10, 5), 4, "дистанционен", D(2026, 11, 25), 6, REAL)))
-    use = usage.water_use(store.documents(), "lyulin", ["2026-10", "2026-11"])
-    assert use.days == 52 and 1000 * use.per_day == pytest.approx(38.5, abs=0.05)
     flow = usage.water_months(store.documents(), "lyulin")
-    assert flow.days == {"2026-10": 27, "2026-11": 25} and sum(flow.used.values()) == pytest.approx(2)
-
-
-def test_one_reading_in_the_period_counts_from_the_previous_one(store, summer):
-    use = usage.water_use(store.documents(), "lyulin", ["2025-09"])
-    assert (use.qty, use.days) == (15, 92)
+    assert flow.days == {"2026-10": 27, "2026-11": 25}
+    assert flow.used == {"2026-10": pytest.approx(2 * 27 / 52), "2026-11": pytest.approx(2 * 25 / 52)}
 
 
 def test_forecast_without_a_later_reading_is_marked(store, load):
@@ -99,8 +100,7 @@ def test_forecast_without_a_later_reading_is_marked(store, load):
     docs = store.documents()
     flow = usage.water_months(docs, "lyulin")
     assert flow.forecast == {"2026-10"} and flow.used["2026-10"] == 10.5
-    use = usage.water_use(docs, "lyulin", ["2026-10"])
-    assert use.dials == () and use.per_day == pytest.approx(10.5 / 31)
+    assert usage.readings(docs, "water", "lyulin") == {}
 
 
 def test_missing_month_is_still_known_from_the_meter(store, load):
@@ -109,23 +109,11 @@ def test_missing_month_is_still_known_from_the_meter(store, load):
     assert usage.water_months(store.documents(), "lyulin").missing == {"2025-08": pytest.approx(15 / 92 * 31)}
 
 
-def test_replaced_meter_keeps_both_readings(store, load):
+def test_replaced_meter_does_not_lose_a_month(store, load):
     load(bill(1, D(2026, 9, 1), D(2026, 9, 30), 6, ("10000001", D(2026, 9, 1), 100, REAL, D(2026, 9, 30), 106, REAL)),
          bill(2, D(2026, 10, 1), D(2026, 10, 31), 7, ("10000009", D(2026, 10, 1), 0, REAL, D(2026, 10, 31), 7, REAL)))
-    use = usage.water_use(store.documents(), "lyulin", ["2026-09", "2026-10"])
-    assert (use.qty, use.days) == (13, 61) and [d.name for d in use.dials] == ["…0001", "…0009"]
-
-
-def test_same_days_a_year_ago(store, load):
-    for i, (month, old, new) in enumerate((("2025-10", 100, 109), ("2025-11", 109, 112),
-                                           ("2026-10", 190, 196), ("2026-11", 196, 202))):
-        start, end = mm.bounds(month)
-        load(bill(i, start, end, new - old, ("10000001", start, old, REAL, end, new, REAL)))
-    docs = store.documents()
-    use = usage.water_use(docs, "lyulin", ["2026-10", "2026-11"])
-    assert usage.water_year_ago(docs, "lyulin", use) == pytest.approx(12 / 61)
-    old = usage.water_use(docs, "lyulin", ["2025-10", "2025-11"])
-    assert usage.water_year_ago(docs, "lyulin", old) is None
+    assert usage.monthly(store.documents(), "water", "lyulin") == {
+        "2026-09": pytest.approx(6), "2026-10": pytest.approx(7)}
 
 
 @pytest.mark.parametrize("seed", range(8))
@@ -157,7 +145,7 @@ def test_settlement_never_changes_the_sum(store, load, seed):
         assert len({round(s.m3 > 0) for s in mine}) == 1  # между два отчета няма месец на минус до месец на плюс
 
 
-@pytest.mark.parametrize("heated, names", [(3, ["Студена, …0001", "Топла, …0002"]), (4.5, ["…0001", "…0002"])])
+@pytest.mark.parametrize("heated, names", [(3, ["Студена", "Топла"]), (4.5, ["Водомер …0001", "Водомер …0002"])])
 def test_hot_water_meter_is_the_one_the_heating_company_confirms(store, load, heated, names):
     """Първият водомер е с 6 m³ на месец, вторият с 3. Ако Топлофикация казва 4,5, не е ясно кой е и не се гадае."""
     for i, month in enumerate(mm.span("2026-07", "2026-10")):
@@ -166,8 +154,10 @@ def test_hot_water_meter_is_the_one_the_heating_company_confirms(store, load, he
                   ("10000002", start, 3 * i, REAL, end, 3 * i + 3, REAL)),
              f.toplo(f"160000000{i}", start, end, due=end)
              + f"15. количество топла вода за имота измерено от фирма {f.bg(heated, 3)} м3\n")
-    use = usage.water_use(store.documents(), "lyulin", mm.span("2026-07", "2026-10"))
-    assert [d.name for d in use.dials] == names
+    docs = store.documents()
+    hot, last = usage.hot_meter(docs, "lyulin"), usage.last_invoice(docs, "water", "lyulin", ["2026-10"])
+    assert [x.name for x in usage.lines(last, hot)] == names == list(usage.readings(docs, "water", "lyulin"))
+    assert usage.water_months(docs, "lyulin").hot.get("2026-10") == (pytest.approx(3) if hot else None)
 
 
 def test_leak_found_by_a_late_reading_is_still_told(store, load):
@@ -181,4 +171,4 @@ def test_leak_found_by_a_late_reading_is_still_told(store, load):
     assert insights.spikes(store.documents(), "lyulin") == []
     load(bill(12, D(2026, 6, 1), D(2026, 6, 30), 24, ("10000001", D(2026, 4, 1), 36, REAL, D(2026, 6, 30), 72, REAL)))
     (found,) = insights.spikes(store.documents(), "lyulin")
-    assert (found.what, found.month) == ("water", "2026-06") and found.now == pytest.approx(36 / 91)
+    assert (found.what, found.month) == ("water", "2026-06") and found.now == pytest.approx(30 * 36 / 91)

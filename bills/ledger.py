@@ -22,7 +22,7 @@ import pandas as pd
 from . import contracts, prices, water
 from . import months as mm
 from .config import COMMON, METERED, PROVIDERS, SERVICES
-from .pdf import ANNUAL
+from .pdf import ANNUAL, INVOICE
 from .store import to_eur
 
 # part: дневна или нощна при тока, иначе празно; количеството и цената са за нея
@@ -159,10 +159,29 @@ def build(docs: list[dict], recurring: list[dict] = (), overrides: dict | None =
     )
 
 
+def _covered(periods: list[tuple[date, date]]) -> set[str]:
+    """Месеците, за които има фактура: всички от първата до последната без дупките между тях.
+
+    Гледат се дните, а не кой месец е покрит донякъде. Периодите започват по средата на месеца, затова две съседни
+    фактури покриват половината от липсващата между тях.
+    """
+    def months_of(start: date, end: date) -> set[str]:
+        pieces = mm.pieces(start, end)
+        return {m for m, piece in pieces.items()
+                if len(pieces) == 1 or mm.days(*piece) / mm.days_in(m) >= mm.COVERED_SHARE}
+
+    own = set().union(*(months_of(*period) for period in periods))
+    out, reached = set(mm.span(min(own), max(own))), min(periods)[1]
+    for start, end in sorted(periods):
+        if (start - reached).days > 1:
+            out -= set(mm.pieces(reached + water.DAY, start - water.DAY)) - own
+        reached = max(reached, end)
+    return out
+
+
 def _metered(docs: list[dict]) -> tuple[list[dict], dict[Pair, set[str]]]:
     rows: list[dict] = []
-    days: dict[Pair, dict[str, set[int]]] = defaultdict(lambda: defaultdict(set))
-    covered: dict[Pair, set[str]] = defaultdict(set)
+    periods: dict[Pair, list[tuple[date, date]]] = defaultdict(list)
 
     # Изравнителната сторнира прогнозните фактури. От тях остава само таксата за дялово
     # разпределение, а енергията идва от изравнителната. Иначе годината се брои два пъти.
@@ -177,13 +196,14 @@ def _metered(docs: list[dict]) -> tuple[list[dict], dict[Pair, set[str]]]:
         if not d["property"]:
             continue
         pair = (d["property"], PROVIDERS[d["provider"]][0])
+        if pair[1] != "heating" or d["doc_type"] in (INVOICE, ANNUAL):  # известие за парно без самата фактура не стига
+            periods[pair].append((d["period_start"], d["period_end"]))
 
         if d["doc_type"] == ANNUAL:
             for part in annual_by_month(d, by_number):
                 amount = to_eur(part.amount, d["currency"])
                 rows.append(_pdf_row(d["id"], pair, part.month,
                                      prices.Part("", part.mwh, amount, amount / part.mwh if part.mwh else None)))
-            covered[pair] |= set(mm.span(mm.of(d["period_start"]), mm.of(d["period_end"])))
             continue
 
         parts = prices.parts(d)
@@ -195,15 +215,7 @@ def _metered(docs: list[dict]) -> tuple[list[dict], dict[Pair, set[str]]]:
             if fair := settled.get(d["id"]):  # разликата до изравнената сума идва от документа с реалния отчет
                 change = prices.Part("", fair.m3 - parts[0].qty, fair.amount - parts[0].amount, prices.of(d).get(""))
                 rows.append(_pdf_row(fair.closing["id"], pair, month, change, share))
-        if len(shares) == 1:
-            covered[pair] |= set(shares)
-        for ordinal in range(d["period_start"].toordinal(), d["period_end"].toordinal() + 1):
-            day = date.fromordinal(ordinal)
-            days[pair][mm.of(day)].add(day.day)
-
-    for pair, by_month in days.items():
-        covered[pair] |= {m for m, ds in by_month.items() if len(ds) / mm.days_in(m) >= mm.COVERED_SHARE}
-    return rows, dict(covered)
+    return rows, {pair: _covered(mine) for pair, mine in periods.items()}
 
 
 def _pdf_row(doc_id: int, pair: Pair, month: str, part: prices.Part, share: float = 1.0) -> dict:
@@ -289,27 +301,28 @@ def _recurring(recurring: list[dict], overrides: dict, horizon: list[str], start
     return rows
 
 
-def tax_amount(item: dict, year: int) -> tuple[float | None, bool]:
-    """Данъкът за годината. True, ако още не е въведен и ползваме последния известен."""
-    if year in item["amounts"]:
-        return item["amounts"][year], False
-    earlier = [y for y in item["amounts"] if y < year]
-    return (item["amounts"][max(earlier)], True) if earlier else (None, False)
+def tax_amount(item: dict, year: int, since: str | None = None) -> tuple[float | None, bool]:
+    """Данъкът за годината. True, ако не е въведен и е приета сумата от най-близката въведена година.
+
+    since: първият месец на апартамента. За години преди първата въведена се приема нейната сума, както при другите
+    постоянни разходи, иначе старите месеци изглеждат по-евтини. Апартамент, който още го е нямало, няма и данък.
+    """
+    amounts = item["amounts"]
+    if year in amounts:
+        return amounts[year], False
+    if earlier := [y for y in amounts if y < year]:
+        return amounts[max(earlier)], True
+    if amounts and since is not None and since <= f"{year}-12":
+        return amounts[min(amounts)], True
+    return None, False
 
 
 def _taxes(items: list[dict], horizon: list[str], starts: dict[str, str]) -> list[dict]:
-    """Годишната сума на 12: данъкът е за цялата година, дори сметките за апартамента да започват по-късно.
-
-    За години преди първата въведена се приема нейната сума, както при другите постоянни разходи. Иначе старите
-    месеци изглеждат по-евтини. Апартамент, който още го е нямало, няма и данък.
-    """
+    """Годишната сума на 12: данъкът е за цялата година, дори сметките за апартамента да започват по-късно."""
     rows = []
     for month in horizon:
         for item in items:
-            year = int(month[:4])
-            amount, assumed = tax_amount(item, year)
-            if amount is None and item["amounts"] and starts.get(item["property"], month) <= f"{year}-12":
-                amount, assumed = item["amounts"][min(item["amounts"])], True
+            amount, assumed = tax_amount(item, int(month[:4]), starts.get(item["property"], ""))
             if amount:
                 rows.append({"month": month, "property": item["property"], "service": "tax", "amount": amount / 12,
                              "source": "assumed" if assumed else "fixed"})

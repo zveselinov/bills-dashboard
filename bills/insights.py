@@ -77,24 +77,24 @@ def _from_usage(old: pd.DataFrame, new: pd.DataFrame, average: float) -> float:
 @dataclass
 class HeatingMonth:
     month: str
-    kwh: float
+    mwh: float
     degree_days: float
     temp_c: float | None
 
     @property
     def per_degree_day(self) -> float:
-        return self.kwh / self.degree_days
+        return self.mwh / self.degree_days
 
 
 def heating_months(docs: list[dict], prop: str) -> list[HeatingMonth]:
-    """Само месеци с реален отчет: при прогнозните киловатчасовете не са твои. С поправките от известията."""
-    kwh = usage.heating(docs, prop).heating
+    """Само месеци с реален отчет: при прогнозните енергията не е твоята. С поправките от известията."""
+    mwh = usage.heating(docs, prop).heating
     out = []
     for d in docs:
         det, month = d["details"], mm.of(d["period_end"])
         if (d["property"] == prop and d["provider"] == "toplofikacia" and det.get("report") == "real"
-                and det.get("degree_days") and kwh.get(month)):
-            out.append(HeatingMonth(month, kwh[month], det["degree_days"], det.get("temp_c")))
+                and det.get("degree_days") and mwh.get(month)):
+            out.append(HeatingMonth(month, mwh[month], det["degree_days"], det.get("temp_c")))
     return sorted(out, key=lambda h: h.month)
 
 
@@ -148,7 +148,7 @@ def _discount(d: dict, today: date) -> Discount | None:
 
 SPIKE = 1.4        # толкова пъти над обичайното
 SPIKE_MONTHS = 6   # от поне толкова месеца се съди какво е обичайно
-LEAST = {"electricity": 1.5, "water": 0.05, "hot_water": 2.0}  # по-малка разлика на ден (kWh, m³) не си струва тревогата
+LEAST = {"electricity": 45.0, "water": 1.5, "hot_water": 0.06}  # по-малка разлика на месец (kWh, m³, MWh) не си струва
 
 
 @dataclass(frozen=True)
@@ -156,8 +156,8 @@ class Spike:
     property: str
     what: str     # electricity, water, hot_water
     month: str
-    now: float    # на ден
-    usual: float  # средно на ден за предишните 12 месеца
+    now: float    # колко е за месеца
+    usual: float  # колко щеше да е за толкова дни, ако беше като през предишните 12 месеца
 
 
 def spikes(docs: list[dict], prop: str) -> list[Spike]:
@@ -166,7 +166,7 @@ def spikes(docs: list[dict], prop: str) -> list[Spike]:
     На третия висок месец поред мълчи: това вече е новото обичайно, а не изненада.
     """
     power, water, heat = usage.electricity(docs, prop), usage.water_months(docs, prop), usage.heating(docs, prop)
-    series = {"electricity": ({m: v + power.night[m] for m, v in power.day.items()}, power.days),
+    series = {"electricity": (usage.monthly(docs, "electricity", prop), power.days),
               "water": ({m: v for m, v in water.used.items() if m not in water.forecast}, water.days),
               "hot_water": (heat.hot_water, {m: mm.days_in(m) for m in heat.hot_water})}
 
@@ -175,7 +175,7 @@ def spikes(docs: list[dict], prop: str) -> list[Spike]:
         before = [m for m in qty if mm.add(month, -12) <= m < month]
         if month not in qty or len(before) < SPIKE_MONTHS:
             return None
-        now, usual = qty[month] / days[month], sum(qty[m] for m in before) / sum(days[m] for m in before)
+        now, usual = qty[month], days[month] * sum(qty[m] for m in before) / sum(days[m] for m in before)
         return Spike(prop, what, month, now, usual) if now >= SPIKE * usual and now - usual >= LEAST[what] else None
 
     def told(what: str, month: str, last: str) -> bool:
@@ -247,7 +247,7 @@ def next_year(ledger: Ledger, recurring: list[dict], taxes: list[dict], prop: st
     данни влиза с дванайсет такива. Това не важи за парното: два зимни месеца не са година, затова без пълни 12 месеца
     парно прогноза няма.
     """
-    last = ledger.months[-1]
+    last = ledger.last_complete(prop) or ledger.months[-1]  # сметките за новия месец идват една по една
     past, ahead = mm.span(mm.add(last, -11), last), mm.span(mm.add(last, 1), mm.add(last, 12))
     rows = ledger.rows[ledger.rows["source"].isin(["pdf", "excel", "manual"])]
     total = 0.0
@@ -300,10 +300,12 @@ def fixed_costs(recurring: list[dict], taxes: list[dict], month: str, agreements
                              12 * monthly, tariff["valid_from"], tariff,
                              min(later, key=lambda t: t["valid_from"], default=None), contract))
     year = int(month[:4])
-    for item in taxes:
-        amount, _ = tax_amount(item, year)
-        if amount:
-            known = max(y for y in item["amounts"] if y <= year)
-            out.append(FixedCost(item["property"], "tax", item["label"], amount / 12, amount, str(known), None))
+    for prop in dict.fromkeys(item["property"] for item in taxes):
+        due = [(item, amount) for item in taxes if item["property"] == prop and (amount := tax_amount(item, year)[0])]
+        if due:
+            total = sum(amount for _, amount in due)
+            known = min(max(y for y in item["amounts"] if y <= year) for item, _ in due)
+            name = SERVICES["tax"] + (f", {len(due)} обекта" if len(due) > 1 else "")
+            out.append(FixedCost(prop, "tax", name, total / 12, total, str(known), None))
     order = {s: i for i, s in enumerate(RECURRING)}
     return sorted(out, key=lambda c: (order.get(c.service, 99), -c.yearly))

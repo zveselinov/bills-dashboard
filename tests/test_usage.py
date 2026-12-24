@@ -1,4 +1,4 @@
-"""Потреблението и цените: по показанията на уредите, по тарифи и без случайни скокове."""
+"""Потреблението и цените: в мерките от фактурите, по тарифи и без случайни скокове."""
 from datetime import date
 
 import factory as f
@@ -17,34 +17,41 @@ def power(n, month, day, night, meter, rates=(0.1, 0.05), prop=f.LYULIN, client=
                          night=((night, rates[1]),), meter=meter, address=prop, client=client)
 
 
-# ---------- ток ----------
+# ---------- последната фактура, както е на хартията ----------
 
-def test_daily_electricity_is_between_the_first_and_the_last_reading(store, load):
+def test_electricity_lines_are_the_dials_on_the_invoice(store, load):
     load(power(1, "2026-09", 100, 40, (1000, 500)), power(2, "2026-10", 120, 50, (1100, 540)))
-    use = usage.electricity_use(store.documents(), "lyulin", ["2026-09", "2026-10"])
-    assert (use.qty, use.days) == (310, 61) and use.per_day == pytest.approx(310 / 61)
-    assert [(d.name, d.first, d.last) for d in use.dials] == [("Дневна", 1000, 1220), ("Нощна", 500, 590)]
-
-
-def test_missing_invoice_does_not_lower_the_daily_electricity(store, load):
-    """Октомври липсва, но електромерът го е отчел: 1100 -> 1230 и 540 -> 590."""
-    load(power(1, "2026-09", 100, 40, (1000, 500)), power(3, "2026-11", 110, 45, (1230, 590)))
-    use = usage.electricity_use(store.documents(), "lyulin", mm.span("2026-09", "2026-11"))
-    assert (use.qty, use.days) == (340 + 135, 91) and len(use.dials) == 2
-
-
-def test_replaced_electricity_meter_is_two_devices(store, load):
-    load(power(1, "2026-09", 100, 40, (1000, 500)), power(2, "2026-10", 30, 10, (0, 0)))
-    use = usage.electricity_use(store.documents(), "lyulin", ["2026-09", "2026-10"])
-    assert use.qty == 180 and [d.last for d in use.dials] == [1100, 540, 30, 10]
-
-
-def test_electricity_a_year_ago_needs_all_the_months(store, load):
-    load(power(1, "2025-10", 62, 31, (100, 50)), power(2, "2026-10", 31, 31, (900, 500)),
-         power(3, "2026-11", 30, 30, (931, 531)))
     docs = store.documents()
-    assert usage.electricity_year_ago(docs, "lyulin", ["2026-10"]) == pytest.approx(3)
-    assert usage.electricity_year_ago(docs, "lyulin", ["2026-10", "2026-11"]) is None
+    last = usage.last_invoice(docs, "electricity", "lyulin", ["2026-09", "2026-10"])
+    assert last["number"] == "0400000002" and [(x.name, x.old, x.new, x.qty) for x in usage.lines(last)] == [
+        ("Дневна", 1100, 1220, 120), ("Нощна", 540, 590, 50)]
+    assert usage.last_invoice(docs, "electricity", "lyulin", ["2026-09"])["number"] == "0400000001"
+    assert usage.last_invoice(docs, "electricity", "lyulin", ["2026-08"]) is None
+    assert usage.readings(docs, "electricity", "lyulin") == {
+        "Дневна": {"2026-09": 1100, "2026-10": 1220}, "Нощна": {"2026-09": 540, "2026-10": 590}}
+
+
+def test_heating_lines_add_up_to_the_invoice(store, load):
+    start, end = mm.bounds("2026-11")
+    load(f.toplo("1600000001", start, end, hot=0.2, heating=0.5, building=0.1, fee=4.0, due=end),
+         f.toplo_note("1800000001", "1600000001", end, "11.2026г. - 11.2026г.", heating=0.05, issued=D(2026, 12, 20)))
+    last = usage.last_invoice(store.documents(), "heating", "lyulin", ["2026-11"])
+    lines = usage.lines(last)
+    assert last["doc_type"] == "invoice"  # известието е поправка, а не месец
+    assert [(x.name, x.qty) for x in lines] == [
+        ("Отопление на имота", 0.5), ("Сградна инсталация", 0.1), ("Топла вода", 0.2), ("Дялово разпределение", None)]
+    assert sum(x.amount for x in lines) == pytest.approx(last["total_eur"]) and lines[-1].amount == pytest.approx(4.8)
+
+
+def test_month_is_in_the_unit_of_the_invoice(store, load):
+    start, end = mm.bounds("2026-10")
+    load(power(2, "2026-10", 120, 50, (1100, 540)),
+         f.toplo("1600000001", start, end, hot=0.2, heating=0.5, building=0.1, due=end),
+         f.voda("0100000001", start, end, 6, issued=end, due=end,
+                meters=[("10000001", start, 1, "реален", end, 7, "реален")]))
+    docs = store.documents()
+    assert {s: usage.monthly(docs, s, "lyulin")["2026-10"] for s in ("electricity", "water", "heating")} == {
+        "electricity": 170, "water": 6, "heating": pytest.approx(0.8)}
 
 
 # ---------- цени ----------
@@ -109,7 +116,7 @@ def test_heating_correction_counts_against_the_weather(store, load):
     load(f.toplo("1600000001", start, end, heating=0.6, due=end, degree_days=350),
          f.toplo_note("1800000001", "1600000001", end, "11.2026г. - 11.2026г.", heating=0.1, issued=D(2026, 12, 20)))
     (month,) = insights.heating_months(store.documents(), "lyulin")
-    assert month.kwh == pytest.approx(700) and month.per_degree_day == pytest.approx(2)
+    assert month.mwh == pytest.approx(0.7) and month.per_degree_day == pytest.approx(0.002)
 
 
 # ---------- необичайно ----------
@@ -153,3 +160,14 @@ def test_next_year_is_at_the_latest_price(store, load):
         day, night = day + 100, night + 40
     book = ledger.build(store.documents(), today=TODAY)
     assert insights.next_year(book, [], []) == pytest.approx(12 * book.total("2026-11"), abs=0.1)
+
+
+def test_next_year_is_still_there_when_the_new_month_has_only_one_bill(store, load):
+    """Токът за декември идва две седмици преди парното. Дотогава прогнозата е по последните пълни 12 месеца."""
+    for i, month in enumerate(mm.span("2025-12", "2026-11")):
+        start, end = mm.bounds(month)
+        load(power(i, month, 100, 40, (1000 + 100 * i, 500 + 40 * i)),
+             f.toplo(f"16000000{i:02d}", start, end, hot=0.2, heating=0.3, due=end))
+    before = insights.next_year(ledger.build(store.documents(), today=TODAY), [], [])
+    load(power(12, "2026-12", 100, 40, (2200, 980)))
+    assert insights.next_year(ledger.build(store.documents(), today=D(2027, 1, 10)), [], []) == pytest.approx(before)

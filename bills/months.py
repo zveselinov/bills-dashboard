@@ -8,7 +8,7 @@ from .config import MONTHS_FULL, MONTHS_SHORT
 
 # Фактура за повече дни от това се разделя по месеци (водата понякога е за 2-3 месеца)
 MAX_SINGLE_MONTH_DAYS = 45
-# Месец е покрит, ако фактурите обхващат поне такава част от дните му
+# Дълга фактура е и за крайните си месеци, ако обхваща поне такава част от дните им
 COVERED_SHARE = 0.45
 
 
@@ -37,13 +37,17 @@ def span(first: str, last: str) -> list[str]:
 
 
 def ranges(months: list[str]) -> str:
-    """['2024-08', '2025-01', '2025-02'] -> 'август 2024, януари 2025 – февруари 2025'"""
+    """['2024-08', '2025-01', '2025-02'] -> 'август 2024, януари – февруари 2025'"""
+    def text(start: str, end: str) -> str:
+        first, last = label(start, full=True), label(end, full=True)
+        return last if start == end else f"{first.split()[0] if start[:4] == end[:4] else first} – {last}"
+
     out, start, prev = [], None, None
     for m in [*sorted(months), None]:
         if start is None:
             start = m
         elif m is None or m != add(prev, 1):
-            out.append(label(start, full=True) if start == prev else f"{label(start, full=True)} – {label(prev, full=True)}")
+            out.append(text(start, prev))
             start = m
         prev = m
     return ", ".join(out)

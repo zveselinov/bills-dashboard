@@ -49,8 +49,8 @@ def test_annual_reconciliation_replaces_the_forecasts(store, load):
     leva = book.rows["amount"].sum() * 1.95583
     assert leva == pytest.approx((3.45 * 100) * 1.2 + 12 * 3 * 1.2, abs=0.05)
     heating = usage.heating(store.documents(), "lyulin")
-    assert heating.heating["2024-08"] == 0 and heating.heating["2025-01"] == pytest.approx(600)
-    assert sum(heating.hot_water.values()) == pytest.approx(450)
+    assert heating.heating["2024-08"] == 0 and heating.heating["2025-01"] == pytest.approx(0.6)
+    assert sum(heating.hot_water.values()) == pytest.approx(0.45)
 
 
 def test_annual_without_the_forecast_invoices_still_adds_up(store, load):
@@ -265,7 +265,7 @@ def test_only_real_reports_enter_the_weather_comparison(store, load):
                  degree_days=350),
          forecast("2025-11", "1600000002", heating=0.6))
     (month,) = insights.heating_months(store.documents(), "lyulin")
-    assert month.kwh == pytest.approx(700) and month.per_degree_day == pytest.approx(2.0)
+    assert month.mwh == pytest.approx(0.7) and month.per_degree_day == pytest.approx(0.002)
 
 
 def test_small_late_invoice_does_not_hide_the_month(two_flats, store, load):

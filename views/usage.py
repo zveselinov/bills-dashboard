@@ -1,10 +1,12 @@
-"""Потребление: колко харчи всеки апартамент на ден и по месеци, показанията на уредите и цените."""
+"""Потребление: колко е на месец, в мерките от фактурите. До всяка графика е последната фактура, за да се сверят."""
+from dataclasses import dataclass, field
+
 import pandas as pd
 import streamlit as st
 
 from bills import charts, insights, panels, theme, ui, usage
 from bills import months as mm
-from bills.config import METERED
+from bills.config import METERED, UNITS
 from bills.prices import DAY, NIGHT
 from bills.ui import eur, num, percent
 
@@ -21,218 +23,190 @@ if not chosen:
     st.info(f"За „{names[prop]}“ няма фактури с потребление. Избери апартамент или „Всички“.")
     st.stop()
 
+Series = dict[str, float]  # месец -> стойност
 
-def frame(columns: dict[str, dict[str, float]]) -> pd.DataFrame:
+
+@dataclass
+class Flat:
+    """Една услуга в един апартамент, за цялата история."""
+    prop: str
+    parts: list[tuple[str, Series, str]]                           # частите на колоната: (име, количество, цвят)
+    missing: Series = field(default_factory=dict)                  # месеци без фактура, количеството е по уреда
+    more: dict[str, tuple[Series, int]] = field(default_factory=dict)  # още колони в таблицата: (стойности, знаци)
+    notes: Series = field(default_factory=dict)                    # фактурирано количество, ако е друго
+    hot: str | None = None                                         # водомерът за топлата вода
+
+    @property
+    def whole(self) -> Series:
+        out = dict(self.missing)
+        for _, values, _ in self.parts:
+            for month, value in values.items():
+                out[month] = out.get(month, 0.0) + value
+        return out
+
+
+def frame(columns: dict[str, Series]) -> pd.DataFrame:
     df = pd.DataFrame({name: {m: values.get(m) for m in months} for name, values in columns.items()})
     df.index = pd.Index([mm.label(m) for m in months], name="Месец")
     return df
 
 
-def within(values: dict[str, float]) -> dict[str, float]:
+def within(values: Series) -> Series:
     return {m: v for m, v in values.items() if m in months}
 
 
-def color(p: str) -> str:
-    return theme.property_color(t, p, list(names))
+def paid(service: str, p: str) -> Series:
+    """месец -> € за услугата, както в таблото."""
+    rows = book.select(p, months)
+    return rows[rows["service"] == service].groupby("month")["amount"].sum().to_dict()
 
 
-def heading(service: str, who: list[str]) -> None:
-    """„Вода, Люлин“. Когато са няколко апартамента, името е на всяко число, на графиката и на показанията."""
-    title = ui.pair_name(who[0], service, names) if len(who) == 1 else ui.service_name(service)
+def without_invoice(service: str, p: str) -> Series:
+    return {g.month: g.qty for g in ui.without_invoice(book, book.months, p) if g.service == service and g.by_meter}
+
+
+# ---------- еднакво за тока, водата и парното ----------
+
+def tiles(service: str, flat: Flat) -> str:
+    """Средно на месец, последният месец и общо: количество и пари."""
+    unit, whole, cost = UNITS[service], flat.whole, paid(service, flat.prop)
+    mine = within(whole)
+    last, before = max(mine), [whole.get(mm.add(m, -12)) for m in mine]
+    latest = (mm.label(last, full=True).capitalize(), ui.measure(mine[last], unit),
+              eur(cost[last]) if last in cost else "фактурата липсва")
+    if len(mine) == 1 or not cost:
+        return ui.stats([latest])
+    ago = "лани" if last == book.months[-1] else "година по-рано"
+    was = "" if None in before else f", {ago} {ui.measure(sum(before) / len(before), unit)}"
+    without = ", без липсващата фактура" if len(cost) < len(mine) else ""
+    return ui.stats([
+        ("Средно на месец", ui.measure(sum(mine.values()) / len(mine), unit), eur(sum(cost.values()) / len(cost)) + was),
+        latest,
+        (f"Общо за {len(mine)} месеца", ui.measure(sum(mine.values()), unit), eur(sum(cost.values())) + without)])
+
+
+def show(service: str, flats: list[Flat]) -> list[Flat]:
+    """По една карта за апартамент: числата, графиката и последната фактура. Сам апартамент е на цяла ширина."""
+    flats = [f for f in flats if within(f.whole)]
+    if not flats:
+        return []
+    single, unit, roomy = len(flats) == 1, UNITS[service], any(len(f.parts) > 1 for f in flats)
+    title = ui.pair_name(flats[0].prop, service, names) if single else ui.service_name(service)
     ui.html(f'<h2 style="margin:1.2rem 0 0;font-size:1.3rem">{ui.key(t, service)}{title}</h2>')
+    top = max(v for f in flats for v in within(f.whole).values())
+    for start in range(0, len(flats), 2):
+        pair = flats[start:start + 2]
+        for column, flat in zip([st.container()] if single else st.columns(2, gap="medium"), pair):
+            with column:
+                card(service, flat, "По месеци" if single else names[flat.prop], unit, top, single, roomy)
+    return flats
 
 
-def last_month(values: dict[str, float], days: dict[str, float]) -> tuple[str, float]:
-    """(месец, на ден) за последния месец от периода."""
-    month = max(within(values))
-    return month, values[month] / days[month]
+def card(service: str, flat: Flat, title: str, unit: str, top: float, wide: bool, roomy: bool) -> None:
+    cost, whole = paid(service, flat.prop), flat.whole
+    parts = [(name, within(values), color) for name, values, color in flat.parts]
+
+    def told(m: str) -> str:
+        lines = [f"<b>{ui.measure(whole[m], unit)}</b>  общо"] if len(parts) > 1 else []
+        if m in flat.notes:
+            lines.append(f"фактурирани {ui.measure(flat.notes[m], unit)}, изравнени по водомера")
+        return "<br>".join([*lines, f"<b>{eur(cost.get(m, 0.0))}</b>  с ДДС"])
+
+    def short(value: float) -> str:
+        """Над колоната: без мярката и с два знака."""
+        return ui.measure(value, unit, 2 if unit == "MWh" else None).removesuffix(ui.NBSP + unit)
+
+    columns = {f"{name}, {unit}": (values, ui.PLACES[unit]) for name, values, _ in parts}
+    if len(parts) > 1:
+        columns[f"Общо, {unit}"] = within(whole), ui.PLACES[unit]
+    columns |= {"Сума, €": (cost, 2)} | flat.more
+    fig = charts.bars(t, months, parts, unit, ui.PLACES[unit], ghosts=flat.missing, told=told, y_max=top, roomy=roomy,
+                      height=290 if wide else 260, label=short)
+    bill = usage.last_invoice(docs, service, flat.prop, months)
+
+    def invoice() -> None:
+        panels.last_invoice(bill, usage.lines(bill, flat.hot))
+        mine = list(mm.pieces(bill["period_start"], bill["period_end"]))
+        booked = sum(cost.get(m, 0.0) for m in mine)
+        if set(mine) <= set(months) and abs(booked - bill["total_eur"]) >= 0.01:
+            st.caption(f"След изравняването за {mm.ranges(mine)} в сметките влизат {eur(booked)}.")
+
+    ui.chart_card(
+        f"{title}, {unit}", fig, frame({name: values for name, (values, _) in columns.items()}),
+        f"{service}_{flat.prop}", digits={name: places for name, (_, places) in columns.items()}, lead=tiles(service, flat),
+        aside=invoice if bill else None, wide=wide, alt=f"{ui.pair_name(flat.prop, service, names)}: {unit} по месеци")
 
 
-def without_invoice(service: str, p: str) -> dict[str, float]:
-    """Месеци без фактура, за които количеството се знае от уреда."""
-    return {g.month: g.qty for g in ui.missing_invoices(book, months, p) if g.service == service and g.by_meter}
+# ---------- ток, вода, парно ----------
+
+def dials(service: str, p: str) -> dict[str, tuple[Series, int]]:
+    return {f"{name}, показание": (values, 0) for name, values in usage.readings(docs, service, p).items()}
 
 
-# ---------- ток ----------
-
-def electricity() -> bool:
-    uses = {p: use for p in chosen if (use := usage.electricity_use(docs, p, months))}
-    if not uses:
-        return False
-    who = list(uses)
-    power = {p: usage.electricity(docs, p) for p in who}
-    whole = {p: {m: v + power[p].night[m] for m, v in within(power[p].day).items()} for p in who}
-    night = {p: sum(within(power[p].night).values()) / (sum(whole[p].values()) or 1) for p in who}
-    heading("electricity", who)
-    if len(who) > 1:
-        ui.html(ui.stats([(names[p], f"{num(use.per_day, 1)} kWh на ден",
-                           f"{num(use.qty, 0)} kWh за {use.days} дни, {night[p]:.0%} нощна") for p, use in uses.items()],
-                         [color(p) for p in who]))
-        series = [(names[p], whole[p], color(p)) for p in who]
-        columns = {f"{names[p]}, kWh": whole[p] for p in who}
-        ghosts = [(names[p], without_invoice("electricity", p), color(p)) for p in who]
-    else:
-        p, use = who[0], uses[who[0]]
-        month, latest = last_month(whole[p], power[p].days)
-        tiles = [("На ден", f"{num(use.per_day, 1)} kWh", f"{num(use.qty, 0)} kWh за {use.days} дни"),
-                 ("Последният месец", f"{num(latest, 1)} kWh", f"на ден, {mm.label(month, full=True)}"),
-                 ("Нощна тарифа", f"{night[p]:.0%}", "от потреблението")]
-        if before := usage.electricity_year_ago(docs, p, months):
-            tiles.insert(1, ("Година по-рано", f"{num(before, 1)} kWh", "на ден, за същите месеци"))
-        ui.html(ui.stats(tiles))
-        by_day, by_night = within(power[p].day), within(power[p].night)
-        series = [("Дневна", by_day, t.electricity), ("Нощна", by_night, t.electricity_night)]
-        columns = {"Дневна, kWh": by_day, "Нощна, kWh": by_night}
-        ghosts = [("", without_invoice("electricity", p), t.electricity)]
-
-    def told(m: str, total: float) -> str:
-        daily = f", {num(total / power[who[0]].days[m], 1)} на ден" if len(who) == 1 else ""
-        return f"<b>{num(total, 0)} kWh</b>  общо{daily}"
-
-    left, right = st.columns([1.5, 1], gap="medium")
-    with left:
-        ui.chart_card("Ток по месеци, kWh", charts.bars(t, months, series, "kWh", ghosts=ghosts, told=told), frame(columns),
-                      "power_kwh", digits=0)
-    with right.card("Показания на електромера", caption="По фактурите. Разликата е потреблението."):
-        panels.readings(uses, "kWh")
-    return True
+def electricity(p: str) -> Flat:
+    power = usage.electricity(docs, p)
+    return Flat(p, [("Дневна", power.day, t.electricity), ("Нощна", power.night, t.electricity_night)],
+                without_invoice("electricity", p), dials("electricity", p))
 
 
-# ---------- вода ----------
-
-def water() -> bool:
-    uses = {p: use for p in chosen if (use := usage.water_use(docs, p, months))}
-    if not uses:
-        return False
-    who = list(uses)
-    flow = {p: usage.water_months(docs, p) for p in who}
-    used = {p: within(flow[p].used) for p in who}
-    ghosts = {p: {m: flow[p].missing.get(m, qty) for m, qty in without_invoice("water", p).items()} for p in who}
-    before = {p: usage.water_year_ago(docs, p, use) for p, use in uses.items()}
-
-    def cubic(value: float) -> str:
-        return f"{num(value, 0 if float(value).is_integer() else 1)} m³"
-
-    heading("water", who)
-    if len(who) > 1:
-        ui.html(ui.stats([
-            (names[p], f"{num(1000 * use.per_day, 0)} литра на ден", f"{cubic(use.qty)} за {use.days} дни"
-             + (f", година по-рано {num(1000 * before[p], 0)}" if before[p] else "")) for p, use in uses.items()],
-            [color(p) for p in who]))
-        series = [(names[p], used[p], color(p)) for p in who]
-        missing = [(names[p], ghosts[p], color(p)) for p in who]
-    else:
-        p, use = who[0], uses[who[0]]
-        month, latest = last_month(used[p], flow[p].days)
-        tiles = [("На ден", f"{num(1000 * use.per_day, 0)} литра", f"{cubic(use.qty)} за {use.days} дни")]
-        if before[p]:
-            tiles.append(("Година по-рано", f"{num(1000 * before[p], 0)} литра", "на ден, за същите дни"))
-        if abs(latest - use.per_day) >= 0.001:  # при един-единствен отчет е същото число
-            tiles.append(("Последният месец", f"{num(1000 * latest, 0)} литра", f"на ден, {mm.label(month, full=True)}"))
-        ui.html(ui.stats(tiles))
-        series, missing = [(names[p], used[p], t.water)], [("", ghosts[p], t.water)]
-
-    def told(m: str, total: float) -> str:
-        if len(who) > 1:
-            return f"<b>{num(total, 1)} m³</b>  общо"
-        return f"{num(1000 * total / flow[who[0]].days[m], 0)} литра на ден"
-
-    forecast = any(m in flow[p].forecast for p in who for m in used[p])
-    left, right = st.columns([1.5, 1], gap="medium")
-    with left:
-        ui.chart_card("Вода по месеци, m³", charts.bars(t, months, series, "m³", 1, ghosts=missing, told=told),
-                      frame({f"{names[p]}, m³": used[p] for p in who}), "water_m3", digits=1,
-                      caption="Колкото са отчели водомерите, а не прогнозата във фактурата."
-                              + (" За последните месеци още няма реален отчет." if forecast else ""))
-    with right.card("Показания на водомерите", caption="По фактурите, само реалните отчети. Разликата е потреблението."):
-        panels.readings(uses, "m³")
-    return True
-
-
-# ---------- парно ----------
-
-def heating() -> bool:
-    heat = {p: usage.heating(docs, p) for p in chosen}
-    parts = {p: [within(h.heating), within(h.hot_water), within(h.undivided)] for p, h in heat.items()}
-    whole = {p: {m: sum(x.get(m, 0.0) for x in xs) for m in months if any(m in x for x in xs)} for p, xs in parts.items()}
-    who = [p for p in chosen if sum(whole[p].values())]
-    if not who:
-        return False
-    heading("heating", who)
-    if len(who) > 1:
-        ui.html(ui.stats([(names[p], f"{num(sum(whole[p].values()), 0)} kWh",
-                           f"{num(sum(parts[p][0].values()), 0)} отопление, {num(sum(parts[p][1].values()), 0)} топла вода")
-                          for p in who], [color(p) for p in who]))
-        ui.chart_card("Топлоенергия по месеци, kWh",
-                      charts.bars(t, months, [(names[p], whole[p], color(p)) for p in who], "kWh"),
-                      frame({f"{names[p]}, kWh": whole[p] for p in who}), "heat_kwh", digits=0)
-        return True
-
-    p = who[0]
-    rooms, taps, mixed = parts[p]
-    hot = usage.hot_water(docs, p, months)
-    tiles = [("Отопление", f"{num(sum(rooms.values()), 0)} kWh", f"{sum(v > 0 for v in rooms.values())} мес. с отопление"),
-             ("Топла вода", f"{num(sum(taps.values()), 0)} kWh", f"{num(hot.m3, 0)} m³" if hot else f"{len(taps)} мес.")]
+def water(p: str) -> Flat:
+    flow, hot = usage.water_months(docs, p), usage.hot_meter(docs, p)
+    missing = {m: flow.missing.get(m, qty) for m, qty in without_invoice("water", p).items()}
+    parts = [("Вода", flow.used, t.water)]
     if hot:
-        cold = max(usage.price_months(docs, "water", [p]).get("", {}).items(), default=(None, 0.0))[1]
-        tiles.append(("1 m³ топла вода", eur(hot.per_m3 + cold), f"{eur(hot.per_m3)} топлене, {eur(cold)} вода" if cold
-                      else "само топленето"))
-    ui.html(ui.stats(tiles))
-    series = [("Отопление", rooms, t.heating), ("Топла вода", taps, t.heating_water)]
-    if mixed:
-        series.append(("Без разбивка", mixed, t.fixed))
-    left, right = st.columns([1.5, 1], gap="medium")
-    with left:
-        ui.chart_card("Топлоенергия по месеци, kWh", charts.bars(
-            t, months, series, "kWh", told=lambda m, total: f"<b>{num(total, 0)} kWh</b>  общо"),
-            frame({f"{name}, kWh": values for name, values, _ in series}), "heat_kwh", digits=0)
-    with right.card("За какво са парите за парно", caption="С ДДС, за избрания период"):
-        cost = [("Отопление", heat[p].heating_cost, t.heating), ("Топла вода", heat[p].hot_water_cost, t.heating_water),
-                ("Без разбивка", heat[p].undivided_cost, t.fixed), ("Дялово разпр.", heat[p].fees, t.fixed)]
-        sums = [(name, sum(within(values).values()), shade) for name, values, shade in cost]
+        parts = [("Студена", {m: v - flow.hot[m] for m, v in flow.used.items()}, t.water),
+                 ("Топла", flow.hot, t.hot_water)]
+    other = {m: v for m, v in flow.billed.items() if abs(v - flow.used[m]) >= 0.5}
+    return Flat(p, parts, missing, dials("water", p), other, hot)
+
+
+def heating(p: str) -> Flat:
+    heat = usage.heating(docs, p)
+    weather = {h.month: h for h in insights.heating_months(docs, p)}
+    parts = [("Отопление", heat.heating, t.heating), ("Топла вода", heat.hot_water, t.hot_water)]
+    if within(heat.undivided):
+        parts.append(("Без разбивка", heat.undivided, t.fixed))
+    return Flat(p, parts, more={
+        "Навън, °C": ({m: h.temp_c for m, h in weather.items()}, 1),
+        "Денградуси": ({m: h.degree_days for m, h in weather.items()}, 0)} if weather else {})
+
+
+def heating_details(p: str) -> None:
+    """За какво са парите, колко струва топлата вода и дали отоплението е повече заради студа."""
+    heat = usage.heating(docs, p)
+    cost = [("Отопление", heat.heating_cost, t.heating), ("Топла вода", heat.hot_water_cost, t.hot_water),
+            ("Без разбивка", heat.undivided_cost, t.fixed), ("Дялово разпр.", heat.fees, t.fixed)]
+    sums = [(name, sum(within(values).values()), color) for name, values, color in cost]
+    left, middle, right = st.columns(3, gap="medium")
+    with left.card("За какво са парите за парно"):
         ui.html(ui.bars([row for row in sums if row[1] >= 0.01]))
-        whole_cost = sum(value for _, value, _ in sums)
-        if sums[1][1] and not sums[2][1]:
-            st.markdown(f"Топлата вода е **{sums[1][1] / whole_cost:.0%}** от сметките.")
-    weather(p)
-    reconciled(p, heat[p])
-    return True
+    if hot := usage.hot_water(docs, p, months):
+        cold = max(usage.price_months(docs, "water", [p]).get("", {}).items(), default=(None, 0.0))[1]
+        with middle.card("Колко струва 1 m³ топла вода"):
+            ui.html(f'<p class="b-big">{eur(hot.per_m3 + cold)}</p>')
+            text = f"{eur(hot.per_m3)} за топленето" + (f" и {eur(cold)} за самата вода." if cold else ".")
+            if not sums[2][1] and (whole := sum(value for _, value, _ in sums)):
+                text += f" Топлата вода е {sums[1][1] / whole:.0%} от парното, {ui.measure(hot.m3, 'm³')} за периода."
+            st.write(text)
+    known = {h.month: h for h in insights.heating_months(docs, p)}
+    if visible := [m for m in months if m in known]:
+        with right.card("Студ или повече топлене?"):
+            st.markdown(weather_text(known[visible[-1]], known.get(mm.add(visible[-1], -12))))
 
 
-def weather(p: str) -> None:
-    """Отоплението спрямо студа: повече ли топлиш, или просто е било по-студено."""
-    known = insights.heating_months(docs, p)
-    visible = [h for h in known if h.month in months]
-    if not visible:
-        return
-    by_month = {h.month: h for h in known}
-    last = visible[-1]
-    before = by_month.get(mm.add(last.month, -12))
-    intensity = {h.month: h.per_degree_day for h in visible}
-    left, right = st.columns([1.5, 1], gap="medium")
-    with left:
-        ui.chart_card("Отопление спрямо студа", charts.bars(
-            t, months, [("kWh на денградус", intensity, t.heating)], "kWh", 2, height=280),
-            frame({"kWh на денградус": intensity,
-                   "Отопление, kWh": {h.month: h.kwh for h in visible},
-                   "Денградуси": {h.month: h.degree_days for h in visible},
-                   "Външна температура, °C": {h.month: h.temp_c for h in visible}}),
-            "heat_intensity", caption="kWh за всеки денградус: колко топлиш, независимо от времето")
-    with right.card("Студ или повече топлене?"):
-        text = (f"{mm.label(last.month, full=True).capitalize()}: **{num(last.kwh, 0)} kWh** отопление "
-                f"при {num(last.degree_days, 0)} денградуса.")
-        if before:
-            colder = last.degree_days / before.degree_days - 1
-            felt = "толкова студено" if abs(colder) < 0.05 else (
-                f"{abs(colder):.0%} по-{'студено' if colder > 0 else 'топло'}")
-            times = last.per_degree_day / before.per_degree_day
-            text += (f"\n\nГодина по-рано: {num(before.kwh, 0)} kWh при {num(before.degree_days, 0)}. "
-                     f"Времето е било {felt}, а на денградус топлиш **{num(times, 1)} пъти** "
-                     f"{'повече' if times >= 1 else 'спрямо тогава'}.")
-        st.markdown(text)
+def weather_text(now: insights.HeatingMonth, before: insights.HeatingMonth | None) -> str:
+    text = f"{mm.label(now.month, full=True).capitalize()}: **{ui.measure(now.mwh, 'MWh')}** отопление."
+    if before is None:
+        return text
+    colder, times = now.degree_days / before.degree_days - 1, now.per_degree_day / before.per_degree_day
+    felt = "Студът е бил същият" if abs(colder) < 0.05 else (
+        f"Времето е било с {abs(colder):.0%} по-{'студено' if colder > 0 else 'топло'}")
+    return (f"{text} Година по-рано: {ui.measure(before.mwh, 'MWh')}.\n\n{felt}, а при еднакъв студ отоплението е "
+            f"**{num(times, 1)} пъти** {'повече' if times >= 1 else 'спрямо тогава'}.")
 
 
-def reconciled(p: str, heat: usage.Heating) -> None:
+def reconciled(p: str) -> None:
+    heat = usage.heating(docs, p)
     fixed_months = sorted(m for m in heat.reconciled if m in months)
     if not fixed_months:
         return
@@ -241,7 +215,7 @@ def reconciled(p: str, heat: usage.Heating) -> None:
     ui.chart_card(
         "Прогнозно срещу реално парно, €", charts.bars(
             t, months, [("След изравняване", actual, t.heating)], "€", 2, height=280,
-            line=("По прогнозни фактури", invoiced), label_last=False),
+            line=("По прогнозни фактури", invoiced)),
         frame({"По прогнозни фактури, €": invoiced, "След изравняване, €": actual}), "heat_reconciled",
         caption=f"Фактурирани {eur(sum(invoiced.values()))}, реално {eur(sum(actual.values()))}. "
                 "В сметките влиза реалното.")
@@ -253,7 +227,7 @@ PRICES = (("electricity", "Ток, €/kWh", 4), ("water", "Вода, €/m³", 
 PARTS = {DAY: "дневна", NIGHT: "нощна", "": ""}
 
 
-def price_card(service: str, title: str, digits: int, prices: dict[str, dict[str, float]]) -> None:
+def price_card(service: str, title: str, digits: int, prices: dict[str, Series]) -> None:
     """Цената и колко се е променила за година. Токът е по тарифи: средната цена мърда и без поскъпване."""
     changes = []
     for part, values in prices.items():
@@ -282,6 +256,11 @@ def all_prices() -> None:
             price_card(service, title, digits, found[service])
 
 
-if not any([electricity(), water(), heating()]):
+heated = []
+if not any([show("electricity", [electricity(p) for p in chosen]), show("water", [water(p) for p in chosen]),
+            heated := show("heating", [heating(p) for p in chosen])]):
     st.info("Няма потребление за избрания период.")
+if len(heated) == 1:
+    heating_details(heated[0].prop)
+    reconciled(heated[0].prop)
 all_prices()

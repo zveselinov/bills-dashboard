@@ -361,6 +361,27 @@ class Store:
             items[r["item_id"]]["amounts"][r["year"]] = r["amount"]
         return list(items.values())
 
+    def save_tax_item(self, label: str, reference: str, prop: str, item_id: int | None = None) -> int:
+        """Обект, за който се плаща данък. Без item_id добавя нов. Връща номера му."""
+        values = (label.strip(), reference.strip(), prop)
+        with self._db() as db:
+            if item_id is None:
+                return db.execute("INSERT INTO tax_items (label, reference, property) VALUES (?, ?, ?)", values).lastrowid
+            db.execute("UPDATE tax_items SET label = ?, reference = ?, property = ? WHERE id = ?", (*values, item_id))
+            return item_id
+
+    def delete_tax_item(self, item_id: int) -> None:
+        with self._db() as db:
+            db.execute("DELETE FROM tax_items WHERE id = ?", (item_id,))  # сумите му си отиват с него
+
+    def set_taxes(self, changes: dict[tuple[int, int], float | None]) -> None:
+        """(обект, година) -> сума; None маха въведената."""
+        with self._db() as db:
+            for (item_id, year), amount in changes.items():
+                db.execute("DELETE FROM taxes WHERE item_id = ? AND year = ?", (item_id, year))
+                if amount is not None:
+                    db.execute("INSERT INTO taxes VALUES (?, ?, ?)", (item_id, year, amount))
+
     def replace_taxes(self, items: list[dict]) -> None:
         with self._db() as db:
             db.execute("DELETE FROM tax_items")

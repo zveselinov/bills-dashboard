@@ -12,6 +12,8 @@ page = st.navigation(
         st.Page("views/usage.py", title="Потребление", icon=":material/electric_meter:"),
         st.Page("views/invoices.py", title="Фактури", icon=":material/receipt_long:"),
         st.Page("views/phone.py", title="Телефон", icon=":material/smartphone:"),
+        st.Page("views/internet.py", title="Интернет", icon=":material/wifi:"),
+        st.Page("views/taxes.py", title="Данъци", icon=":material/account_balance:"),
         st.Page("views/fixed.py", title="Постоянни разходи", icon=":material/edit_calendar:"),
     ],
     position="top",

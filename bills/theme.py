@@ -22,7 +22,7 @@ class Tokens:
     heating: str
     fixed: str
     electricity_night: str   # по-тъмна стъпка на същия цвят: част от тока
-    heating_water: str       # същото за топлата вода в парното
+    hot_water: str           # топлата вода: и в кубиците, и в парното
     properties: tuple[str, ...]
     common: str
 
@@ -30,13 +30,13 @@ class Tokens:
 DARK = Tokens(
     surface="#1c2126", ink="#edf0f2", muted="#a3adb5", grid="#2c333a", axis="#4a555e",
     water="#338ced", electricity="#d28e05", heating="#d8453a", fixed="#76828c",
-    electricity_night="#7d5a12", heating_water="#8d443e",
+    electricity_night="#855c00", hot_water="#cc7db3",
     properties=("#9887ef", "#00a888"), common="#76828c",
 )
 LIGHT = Tokens(
     surface="#ffffff", ink="#1b2024", muted="#5c6870", grid="#e4e8eb", axis="#bcc5cb",
     water="#257de0", electricity="#e0a100", heating="#d8402f", fixed="#929ea7",
-    electricity_night="#8a6300", heating_water="#e79a90",
+    electricity_night="#8a6300", hot_water="#a2468a",
     properties=("#6a4ce2", "#00b894"), common="#929ea7",
 )
 
@@ -65,7 +65,7 @@ def css(t: Tokens) -> str:
 .b-num {{ font-variant-numeric: tabular-nums; }}
 
 /* броячът: черни барабани за евро, червени за центове, като на водомер */
-.b-meter {{ display: flex; align-items: flex-end; gap: 3px; margin: .35rem 0 .9rem; }}
+.b-meter {{ display: flex; flex-wrap: wrap; align-items: flex-end; gap: 3px; margin: .35rem 0 .9rem; }}
 .b-meter i {{
   font-style: normal; font-weight: 700; font-size: 3.4rem; line-height: 1; color: #fff;
   min-width: 2.35rem; padding: .5rem .2rem .55rem; text-align: center; border-radius: 4px;
@@ -77,6 +77,7 @@ def css(t: Tokens) -> str:
 .b-meter small {{ font-size: 1.1rem; line-height: 1; padding: 0 0 .7rem .3rem; }}
 
 .b-lead {{ font-size: 1.1rem; line-height: 1.5; max-width: 34rem; margin: 0; }}
+.b-big {{ font-size: 1.55rem; line-height: 1.25; font-weight: 700; margin: 0; }}
 
 /* име, лента, сума */
 .b-bars {{ display: grid; grid-template-columns: max-content 1fr max-content; gap: .5rem .9rem; align-items: center; }}
@@ -107,8 +108,14 @@ table.b-table tr.sum td {{ font-weight: 700; border-top: 1px solid {t.axis}; }}
 .b-r {{ text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }}
 .b-strong {{ font-weight: 700; }}
 .b-indent:not(.b-r) {{ padding-left: 1.1rem; }}
-[class*="st-key-line_cost_head"] {{ border-top: 0; padding-top: 0; min-height: 0; }}
-[class*="st-key-line_cost_sum_"], [class*="st-key-line_cost_total"] {{ border-top-color: {t.axis}; }}
+[class*="st-key-line_cost_head"], [class*="st-key-line_tax_head"] {{ border-top: 0; padding-top: 0; min-height: 0; }}
+[class*="st-key-line_cost_sum_"], [class*="st-key-line_cost_total"], [class*="st-key-line_tax_total"] {{
+  border-top-color: {t.axis};
+}}
+/* сумите в полетата са една под друга с общото; сивото е прието, а не въведено */
+[class*="st-key-line_tax_"] input {{ text-align: right; font-variant-numeric: tabular-nums; }}
+[class*="st-key-line_tax_"] input::placeholder {{ font-style: italic; }}
+[class*="st-key-line_tax_fields_"] {{ border-top: 0; padding: 0 0 .7rem; justify-content: flex-end; }}
 
 /* колко от срока на договора е минал */
 .b-term {{ margin: .2rem 0 .9rem; }}
@@ -121,14 +128,29 @@ table.b-table tr.sum td {{ font-weight: 700; border-top: 1px solid {t.axis}; }}
 /* графика, в която колоните се кликат */
 [class*="st-key-pick_"] .nsewdrag {{ cursor: pointer; }}
 
-/* кой месец има фактура */
-.b-cover {{ display: grid; gap: 3px; align-items: center; font-size: .85rem; min-width: max-content; }}
-.b-cover i {{ display: block; height: 16px; border-radius: 3px; }}
+/* кой месец има фактура; червената рамка минава през целия месец до името на липсващата */
+.b-cover {{ display: grid; gap: 4px 3px; align-items: center; font-size: .85rem; min-width: max-content; padding: 3px; }}
+.b-cover i, .b-legend i {{ display: block; height: 16px; border-radius: 3px; }}
 .b-cover > span {{ position: sticky; left: 0; background: {t.surface}; padding-right: .4rem; z-index: 1; }}
-.b-cover i.no {{ border: 1px solid {t.grid}; }}
-.b-cover i.gap {{ border: 2px solid {t.heating}; }}
-.b-cover i.wait {{ border: 1.5px dashed {t.muted}; }}
+.b-cover i.no, .b-legend i.no {{ border: 1px solid {t.grid}; }}
+.b-cover i.gap, .b-legend i.gap {{
+  border: 1.5px solid {t.heating};
+  background: repeating-linear-gradient(-45deg, {t.heating} 0 2px, transparent 2px 5px);
+}}
+.b-cover i.wait, .b-legend i.wait {{ border: 1.5px dashed {t.muted}; }}
 .b-cover em {{ font-style: normal; color: {t.muted}; white-space: nowrap; width: 0; }}  /* годината не разпъва колоната */
+.b-cover b {{ align-self: stretch; margin: -2px -3px -4px; border: 1.5px solid {t.heating}; border-radius: 5px;
+              background: color-mix(in srgb, {t.heating} 16%, transparent); }}
+.b-cover small {{
+  justify-self: start; position: sticky; left: 3px; right: 3px;  /* вижда се и когато месецът ѝ е извън екрана */
+  white-space: nowrap; font-size: .95rem; font-weight: 600; color: {t.ink};
+  background: color-mix(in srgb, {t.heating} 16%, {t.surface});
+  border: 1.5px solid {t.heating}; border-radius: 5px; padding: .1rem .5rem; margin: 0 -3px;
+}}
+.b-cover small.end {{ justify-self: end; }}
+.b-legend {{ display: flex; flex-wrap: wrap; gap: .3rem 1.2rem; margin: .7rem 0 .4rem; color: {t.muted}; font-size: .9rem; }}
+.b-legend span {{ display: inline-flex; align-items: center; gap: .45rem; }}
+.b-legend i {{ width: 16px; }}
 
 /* поясненията: Streamlit ги прави с прозрачност и в светлата тема са под 4,5:1 */
 [data-testid="stCaptionContainer"], [data-testid="stCardCaption"] {{ opacity: 1; }}

@@ -23,27 +23,35 @@ after = contracts.following(agreements, contract) if contract else None
 urgent = contract is not None and contracts.is_urgent(agreements, contract, today)
 usual = phone.usual(recurring, this_month)
 
-# ---------- колко е за годината ----------
+# ---------- колко е общо и по години ----------
 
-this_year = {m: p for m, p in paid.items() if m[:4] == str(today.year) and m <= this_month}
-last_year = [p for m, p in paid.items() if m[:4] == str(today.year - 1)]
+until_now = {m: p for m, p in paid.items() if m <= this_month}
+total = sum(p.amount for p in until_now.values())
 
 
 def lead() -> str:
-    if not this_year:
+    if not until_now:
         return "Въведи договора или сумата за някой месец."
-    text = f"Средно {eur(sum(p.amount for p in this_year.values()) / len(this_year))} на месец."
-    if (extra := sum(p.extra for p in this_year.values())) >= 0.01:
-        text += f" Над договора: {eur(extra)}."
-    if len(last_year) == 12:
-        text += f" През {today.year - 1}: {eur(sum(p.amount for p in last_year))}."
-    return text
+    text = f"От {mm.label(min(until_now), full=True)} досега, средно {eur(total / len(until_now))} на месец."
+    extra = sum(p.extra for p in until_now.values())
+    return f"{text} Над договора: {eur(extra)}." if extra >= 0.01 else text
+
+
+def by_year() -> list[tuple[str, str, str]]:
+    """Последните години, най-новата е първа. По-старите са в таблицата."""
+    out = []
+    for year in sorted({m[:4] for m in until_now}, reverse=True)[:3]:
+        mine = [p.amount for m, p in until_now.items() if m[:4] == year]
+        out.append((f"За {year}", eur(sum(mine)), f"средно {eur(sum(mine) / len(mine))} на месец"))
+    return out
 
 
 left, right = st.columns([1, 1.25], gap="large")
 with left:
     st.title("Телефон", anchor=False)
-    ui.html(ui.meter(sum(p.amount for p in this_year.values()), f"за {today.year}") + f'<p class="b-lead">{lead()}</p>')
+    ui.html(ui.meter(total, "общо до момента") + f'<p class="b-lead">{lead()}</p>')
+    if until_now:
+        ui.html(ui.stats(by_year()))
 
 # ---------- договорът ----------
 
@@ -142,7 +150,7 @@ with st.card("Колко платих", caption="Въведеното остав
         "Година": st.column_config.TextColumn(disabled=True, pinned=True, width=70),
         **{m: forms.money(64) for m in MONTHS_SHORT},
         whole: forms.money(84, disabled=True),
-    }, save_years, cleared="по договора")
+    }, save_years, cleared="по договора", total=f"Общо до момента {eur(total)}")
     source = "от стария Excel и по договора" if any(p.source == "excel" for p in paid.values()) else "по договора"
     told = f"Въведени: {mm.ranges(list(by_hand))}. Останалите са {source}." if by_hand else (
         f"Още няма въведен месец, сумите са {source}.")

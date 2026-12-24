@@ -63,6 +63,17 @@ def signed(value: float, digits: int = 2, unit: str = "€") -> str:
     return f"{plus}{body}{NBSP}{unit}"
 
 
+PLACES = {"kWh": 0, "m³": 1, "MWh": 3}
+
+
+def measure(value: float, unit: str, digits: int | None = None) -> str:
+    """Количество в мярката от фактурата: „150 kWh“, „4 m³“, „4,5 m³“, „0,850 MWh“"""
+    places = PLACES[unit] if digits is None else digits
+    if unit == "m³" and abs(value - round(value)) < 0.05:  # водомерът показва цели кубици
+        places = 0
+    return f"{num(value, places)}{NBSP}{unit}"
+
+
 def percent(now: float, before: float, digits: int = 0) -> str:
     return signed(100 * (now / before - 1), digits, "%").replace(NBSP, "") if before > 0 else ""
 
@@ -88,6 +99,11 @@ def count(n: int, one: str, many: str) -> str:
 
 def day(d: date) -> str:
     return f"{d.day:02d}.{d.month:02d}.{d.year}"
+
+
+def period(start: date, end: date) -> str:
+    """„10.03 – 09.04.2026“, а през Нова година „20.12.2025 – 19.01.2026“"""
+    return f"{f'{start:%d.%m}' if start.year == end.year else day(start)} – {day(end)}"
 
 
 def long_day(d: date) -> str:
@@ -142,13 +158,18 @@ def get_ledger() -> ledger.Ledger:
 
 @st.cache_data(show_spinner=False)
 def _missing(revision: int, excel_key: tuple, today: date) -> dict[ledger.Pair, dict[str, gaps.Gap]]:
-    return gaps.find(_ledger(revision, excel_key, today), _documents(revision))
+    return gaps.find(_ledger(revision, excel_key, today), _documents(revision), today)
+
+
+def without_invoice(book: ledger.Ledger, months: list[str], prop: str | None = None) -> list[gaps.Gap]:
+    """Месеците без фактура за показания период, с очакваната сума: и липсващите, и тези, които още се чакат."""
+    found = _missing(store().revision(), _excel_key(), date.today())
+    return [found[pair][m] for m in months for pair in book.missing_in(m, prop)]
 
 
 def missing_invoices(book: ledger.Ledger, months: list[str], prop: str | None = None) -> list[gaps.Gap]:
-    """Липсващите фактури за показания период, с очакваната сума."""
-    found = _missing(store().revision(), _excel_key(), date.today())
-    return [found[pair][m] for m in months for pair in book.missing_in(m, prop)]
+    """Само липсващите: тези, които вече трябваше да са дошли."""
+    return [g for g in without_invoice(book, months, prop) if not g.awaited]
 
 
 def import_with_progress(action, waiting: int, doing: str = "Чета") -> list[ingest.Result]:
@@ -269,22 +290,46 @@ def service_name(service: str) -> str:
 
 
 def chart_card(title: str, fig, data: pd.DataFrame, name: str, caption: str | None = None, alt: str = "",
-               on_month: Callable[[str], None] | None = None, months: list[str] | None = None, digits: int = 2) -> None:
-    """Всяка графика има и таблица със същите числа. on_month(месец) се вика при клик върху колоната му."""
+               on_month: Callable[[str], None] | None = None, months: list[str] | None = None,
+               digits: int | dict[str, int] = 2, lead: str = "", aside: Callable[[], None] | None = None,
+               wide: bool = False) -> None:
+    """Всяка графика има и таблица със същите числа. on_month(месец) се вика при клик върху колоната му.
+
+    lead: HTML над графиката. aside(): нещо към нея, вдясно в широка карта (wide) и отдолу в тясна.
+    """
     card = st.card(title, caption=caption)
     view = card.header_extras.segmented_control(
         "Изглед", ["Графика", "Таблица"], default="Графика", required=True,
         key=f"view_{name}", label_visibility="collapsed")
-    with card:
+
+    def draw() -> None:
         if view == "Таблица":
             _table(data, name, digits)
         else:
             _plot(fig, name, alt or title, on_month, months)
 
+    with card:
+        if lead:
+            html(lead)
+        if aside and wide and view != "Таблица":  # таблицата иска цялата ширина
+            left, right = st.columns([1.6, 1], gap="large")
+            with left:
+                draw()
+            with right:
+                aside()
+        else:
+            draw()
+            if aside:
+                aside()
 
-def _table(data: pd.DataFrame, name: str, digits: int) -> None:
+
+def _table(data: pd.DataFrame, name: str, digits: int | dict[str, int]) -> None:
     """Числата са като навсякъде другаде: с десетична запетая и празно, където няма данни."""
-    text = pd.DataFrame({c: ["" if pd.isna(v) else num(v, digits) for v in data[c]] for c in data}, index=data.index)
+    def text_of(column: str) -> list[str]:
+        places = digits.get(column, 2) if isinstance(digits, dict) else digits
+        return ["" if pd.isna(v) else num(v, places) for v in data[column]]
+
+    text = pd.DataFrame({c: text_of(c) for c in data}, index=data.index)
     longest = max((len(str(label)) for label in text.index), default=0)
     height = 38 + 35 * len(text) if len(text) <= 16 else 38 + 35 * 16 + 17  # половин ред подсказва, че има още
     st.dataframe(text, width="stretch", height=height, key=f"table_{name}",
@@ -382,15 +427,14 @@ def estimate(run: list[gaps.Gap]) -> str:
     if not all(g.by_meter for g in run):
         return f"обикновено около {eur(g.amount)}" + (f" на месец, общо {total}" if len(run) > 1 else "")
     meter = {"water": "водомер", "electricity": "електромер"}[g.service]
-    qty = round(sum(g.qty for g in run), 2)
-    return f"{num(qty, 0 if g.unit == 'kWh' or qty.is_integer() else 1)} {g.unit} по {meter}, около {total}"
+    return f"{measure(sum(g.qty for g in run), g.unit)} по {meter}, около {total}"
 
 
-def missing_text(book: ledger.Ledger, months: list[str], prop: str | None = None) -> list[str]:
+def missing_text(items: list[gaps.Gap], prop: str | None = None) -> list[str]:
     """„Вода, Люлин за май 2024 (8 m³ по водомер, около 12,00 €)“"""
     names = store().properties()
     out = []
-    for run in gaps.grouped(missing_invoices(book, months, prop)):
+    for run in gaps.grouped(items):
         note = estimate(run)
         out.append(f"{pair_name(run[0].property, run[0].service, names, prop)} за {mm.ranges([g.month for g in run])}"
                    + (f" ({note})" if note else ""))
@@ -407,10 +451,13 @@ def notices(book: ledger.Ledger, months: list[str], prop: str | None) -> None:
         st.warning(f"{len(book.unassigned)} фактури са за непознат адрес и не влизат в сметката. "
                    "Избери им апартамент в „Фактури“.", icon=":material/location_off:")
     late_pairs = sorted(book.late_services(months, prop).items(), key=lambda kv: kv[1])
-    if missing := missing_text(book, months, prop):
+    absent = without_invoice(book, months, prop)
+    told = [f"{word}: {'; '.join(missing_text(mine, prop))}."
+            for word, awaited in (("Липсва фактура", False), ("Още се чака", True))
+            if (mine := [g for g in absent if g.awaited == awaited])]
+    if told:
         partial = any(not book.is_complete(m, prop) for m in months)
-        st.caption(f":material/info: Липсва фактура: {'; '.join(missing)}."
-                   + (" Непълните месеци не влизат в средното." if partial else ""))
+        st.caption(f":material/info: {' '.join(told)}" + (" Непълните месеци не влизат в средното." if partial else ""))
     late = [f"{pair_name(*pair, names, prop)} от {mm.label(start, full=True)}"
             for pair, start in late_pairs]
     if late:
@@ -426,7 +473,7 @@ def notices(book: ledger.Ledger, months: list[str], prop: str | None) -> None:
                    "и е приета първата известна.")
     if guessed := sorted({m[:4] for m in assumed[later]["month"]}):
         st.caption(f":material/info: Данъците за {', '.join(guessed)} още не са въведени, "
-                   "ползвам последните известни. Въвеждат се в „Постоянни разходи“.")
+                   "ползвам последните известни. Въвеждат се в „Данъци“.")
 
 
 def empty_state() -> None:

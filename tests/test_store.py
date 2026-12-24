@@ -10,7 +10,7 @@ import factory as f
 import pandas as pd
 import pytest
 
-from bills import forms, ingest, insights, ui
+from bills import forms, ingest, insights, ledger, ui
 from bills import months as mm
 from bills.store import Store
 
@@ -94,11 +94,14 @@ def test_database_from_the_previous_version_is_upgraded(tmp_path):
 
 
 def test_fixed_costs_per_month_and_per_year():
-    taxes = [{"label": "Жилище", "property": "lyulin", "amounts": {2026: 48.0}}]
+    taxes = [{"label": "Жилище", "property": "lyulin", "amounts": {2026: 48.0}},
+             {"label": "Гараж", "property": "common", "amounts": {2026: 6.0}},
+             {"label": "Кола", "property": "common", "amounts": {2025: 5.0, 2027: 6.0}}]
     phone = [{"service": "phone", "property": "common", "amount": 10.0, "per": "month", "speed_mbps": None,
               "valid_from": "2026-01"}]
     assert [(c.name, c.monthly, c.yearly, c.since) for c in insights.fixed_costs(phone, taxes, "2027-02")] == [
-        ("Телефон", 10.0, 120.0, "2026-01"), ("Жилище", 4.0, 48.0, "2026")]  # 2027 още не е въведена
+        ("Телефон", 10.0, 120.0, "2026-01"), ("Данъци", 4.0, 48.0, "2026"),  # 2027 още не е въведена
+        ("Данъци, 2 обекта", 1.0, 12.0, "2026")]
 
 
 @pytest.mark.parametrize("text, amount", [
@@ -130,6 +133,28 @@ def test_overrides_and_taxes_round_trip(store):
     assert store.taxes()[0]["amounts"] == {2026: 19.0}
 
 
+def test_tax_items_are_edited_one_by_one(store):
+    car = store.save_tax_item(" Кола ", "1234А1", "common")
+    flat = store.save_tax_item("Жилище", "", "lyulin")
+    store.set_taxes({(car, 2026): 19.0, (flat, 2026): 40.0, (car, 2025): 18.0})
+    store.set_taxes({(car, 2026): 20.5, (car, 2025): None})
+    store.save_tax_item("Жилище и гараж", "5678", "ovcha_kupel", flat)
+    assert [(i["label"], i["reference"], i["property"], i["amounts"]) for i in store.taxes()] == [
+        ("Кола", "1234А1", "common", {2026: 20.5}), ("Жилище и гараж", "5678", "ovcha_kupel", {2026: 40.0})]
+    store.delete_tax_item(car)
+    assert [i["label"] for i in store.taxes()] == ["Жилище и гараж"]
+    with store._db() as db:
+        assert db.execute("SELECT COUNT(*) FROM taxes").fetchone()[0] == 1  # сумите си отиват с обекта
+
+
+@pytest.mark.parametrize("year, since, expected", [
+    (2026, "2020-01", (40.0, False)), (2028, "2020-01", (42.0, True)), (2024, "2020-01", (40.0, True)),
+    (2024, "2025-03", (None, False)), (2025, "2025-03", (40.0, True)), (2024, None, (None, False))])
+def test_tax_for_a_year_without_an_amount(year, since, expected):
+    """Приема се най-близката въведена година, но не и за години, в които апартамента го е нямало."""
+    assert ledger.tax_amount({"amounts": {2026: 40.0, 2027: 42.0}}, year, since) == expected
+
+
 def test_backup_once_a_day_and_the_first_of_every_month_forever(store, tmp_path):
     copies = tmp_path / "copies"
     copies.mkdir()
@@ -145,7 +170,7 @@ def test_backup_once_a_day_and_the_first_of_every_month_forever(store, tmp_path)
 
 @pytest.mark.parametrize("months, text", [
     (["2024-08"], "август 2024"),
-    (["2024-08", "2025-01", "2025-02"], "август 2024, януари 2025 – февруари 2025"),
+    (["2024-08", "2025-01", "2025-02"], "август 2024, януари – февруари 2025"),
     ([], ""),
 ])
 def test_month_ranges(months, text):

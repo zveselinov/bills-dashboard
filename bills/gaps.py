@@ -30,6 +30,7 @@ class Gap:
     amount: float | None  # € с ДДС; None: няма по какво да се прецени
     qty: float | None     # по водомер или електромер; None: сумата е само обичайната
     period: Hole | None = None
+    awaited: bool = False  # още не ѝ е дошло времето: чака се, а не липсва
 
     @property
     def by_meter(self) -> bool:
@@ -52,12 +53,14 @@ def grouped(items: list[Gap]) -> list[list[Gap]]:
     return sorted(runs, key=lambda run: run[-1].month, reverse=True)
 
 
-def find(book: Ledger, docs: list[dict]) -> dict[Pair, dict[str, Gap]]:
-    """(апартамент, услуга) -> месец -> Gap, за всички липсващи месеци в книгата."""
+def find(book: Ledger, docs: list[dict], today: date) -> dict[Pair, dict[str, Gap]]:
+    """(апартамент, услуга) -> месец -> Gap, за всички месеци без фактура в книгата."""
+    waiting = {(e.property, e.service, e.month) for e in expected(book, docs, today) if not e.late}
     out: dict[Pair, dict[str, Gap]] = {}
     for pair, months in book.gaps().items():
         exact = _by_meter(pair, docs, months)
-        out[pair] = {m: exact.get(m) or Gap(*pair, m, _usual(book, pair, m), None) for m in months}
+        out[pair] = {m: exact.get(m) or Gap(*pair, m, _usual(book, pair, m), None, awaited=(*pair, m) in waiting)
+                     for m in months}
     return out
 
 
@@ -175,9 +178,10 @@ def expected(book: Ledger, docs: list[dict], today: date) -> list[Expected]:
         while True:
             end = _month_later(end)
             month, about = mm.of(end - timedelta(days=10)), end + lag
-            if month not in book.covered.get(pair, ()):
-                out.append(Expected(*pair, month, about, late=today > about + grace, later=not lag))
-            if about >= today:
+            late = today > about + grace
+            if absent := month not in book.covered.get(pair, ()):
+                out.append(Expected(*pair, month, about, late=late, later=not lag))
+            if about >= today or (absent and not late):
                 break
     order = {s: i for i, s in enumerate(METERED)}
     return sorted(out, key=lambda e: (e.about, e.property, order[e.service]))

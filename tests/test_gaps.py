@@ -14,7 +14,7 @@ TODAY = D(2026, 12, 23)
 
 def found(store, today=TODAY, **kw):
     docs = store.documents()
-    return gaps.find(ledger.build(docs, today=today, **kw), docs)
+    return gaps.find(ledger.build(docs, today=today, **kw), docs, today)
 
 
 @pytest.fixture
@@ -124,6 +124,8 @@ def test_expected_invoices(store, load):
     assert ("electricity", "2026-12", D(2027, 1, 10), True) in late
     assert ("heating", "2027-01", D(2027, 1, 31), False) in late     # и следващата
     assert coming(store, D(2027, 12, 1)) == []                       # закрита партида не напомня вечно
+    soon = coming(store, D(2027, 1, 12))  # още може да дойде: следващата след нея не се споменава
+    assert soon == [("heating", "2026-12", D(2026, 12, 31), False), ("electricity", "2026-12", D(2027, 1, 10), False)]
 
 
 def test_invoices_read_by_an_older_parser_are_refreshed_once(store, load, folder):

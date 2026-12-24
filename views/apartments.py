@@ -2,10 +2,9 @@
 import pandas as pd
 import streamlit as st
 
-from bills import charts, insights, panels, theme, ui
+from bills import charts, insights, panels, theme, ui, usage
 from bills import months as mm
-from bills.config import COMMON, FIXED, SERVICES
-from bills.ledger import group_recurring, monthly_amount, tariff_for
+from bills.config import COMMON, FIXED, METERED, SERVICES, UNITS
 from bills.ui import eur, num
 
 t = theme.tokens()
@@ -23,9 +22,9 @@ if not apartments:
 
 # ---------- една и съща скала, иначе сравнението лъже ----------
 
-missing = ui.missing_invoices(book, months)
+absent = ui.without_invoice(book, months)
 totals = book.select(None, months).groupby(["property", "month"])["amount"].sum()
-for g in missing:
+for g in absent:
     totals[(g.property, g.month)] = totals.get((g.property, g.month), 0.0) + (g.amount or 0.0)
 highest = max(totals[p].max() for p in apartments) * 1.16
 credits = book.select(None, months).query("amount < 0").groupby(["property", "month"])["amount"].sum()
@@ -34,7 +33,8 @@ lowest = min(credits.min() * 1.3, 0.0) if len(credits) else 0.0
 for start in range(0, len(apartments), 2):
     for column, prop in zip(st.columns(2, gap="medium"), apartments[start:start + 2]):
         rows = book.select(prop, months)
-        ghosts = [charts.Ghost(g.month, g.service, g.amount, SERVICES[g.service]) for g in missing if g.property == prop]
+        ghosts = [charts.Ghost(g.month, g.service, g.amount, SERVICES[g.service], g.awaited)
+                  for g in absent if g.property == prop]
         average, full = insights.average_month(book, prop, months)
         data = rows.pivot_table(index="month", columns="service", values="amount", aggfunc="sum").reindex(months)
         data = data[[s for s in SERVICES if s in data]].rename(columns=SERVICES)
@@ -69,21 +69,17 @@ if month:
     with left.card(f"{mm.label(month, full=True).capitalize()}, по услуги"):
         ui.html(ui.table(["€", *(names[p] for p in present)], body, total=True))
 
-# ---------- интернет: еднаква цена, различна скорост ----------
+# ---------- потреблението едно до друго ----------
 
-plans = []
-for (prop, service), tariffs in group_recurring(ui.store().recurring()).items():
-    if service == "internet" and prop in apartments:
-        plan, _ = tariff_for(tariffs, months[-1])
-        if plan["speed_mbps"]:
-            yearly = monthly_amount(plan) * 12
-            plans.append((prop, insights.recurring_name(plan), yearly, yearly / plan["speed_mbps"]))
-if plans:
-    with right.card("Интернет"):
-        ui.html(ui.table(["€", "На месец", "На година", "За 1 Mbps"], [
-            [f"{names[p]}<br><small class='b-muted'>{name}</small>", num(yearly / 12), num(yearly), num(per)]
-            for p, name, yearly, per in plans]))
-        cheap, dear = min(plans, key=lambda x: x[3]), max(plans, key=lambda x: x[3])
-        if dear[3] / cheap[3] >= 1.3:
-            ui.html(f"<p>За същата скорост {names[dear[0]]} излиза <b style='white-space:nowrap'>"
-                    f"{num(dear[3] / cheap[3], 1)} пъти по-скъпо</b> от {names[cheap[0]]}.</p>")
+def usual(service: str, p: str) -> str:
+    """Средно на месец за периода, в мярката от фактурата."""
+    used = [v for m, v in usage.monthly(ui.documents(), service, p).items() if m in months]
+    return ui.measure(sum(used) / len(used), UNITS[service]) if used else '<span class="b-muted">няма</span>'
+
+
+metered = [s for s in METERED if any(book.covered.get((p, s), set()) & set(months) for p in apartments)]
+if metered:
+    body = [[f"{ui.key(t, s)}{SERVICES[s]}", *(usual(s, p) for p in apartments)] for s in metered]
+    with right.card("Потребление, средно на месец"):
+        ui.html(ui.table(["", *(names[p] for p in apartments)], body))
+        st.page_link("views/usage.py", label="По месеци и с последните фактури", icon=":material/electric_meter:")

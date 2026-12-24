@@ -93,7 +93,8 @@ def main() -> int:
         if account["property"] is None:
             print(f"НЕИЗБРАН АПАРТАМЕНТ: {account['provider']} {account['account']}, {account['address']}")
     today = date.today()
-    for run in gaps.grouped([g for found in gaps.find(book, docs).values() for g in found.values()]):
+    absent = [g for found in gaps.find(book, docs, today).values() for g in found.values() if not g.awaited]
+    for run in gaps.grouped(absent):
         known = None not in [g.amount for g in run]
         print(f"ЛИПСВА: {SERVICES[run[0].service]} {names[run[0].property]}, {mm.ranges([g.month for g in run])}"
               + (f", около {sum(g.amount for g in run):.2f} €" if known else ""))

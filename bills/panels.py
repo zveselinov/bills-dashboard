@@ -13,6 +13,7 @@ from .ledger import Ledger
 from .pdf import ANNUAL, INVOICE
 from .ui import eur, num
 
+PAGE_OF = {"phone": "Телефон", "internet": "Интернет", "tax": "Данъци"}  # разходите със свой таб
 SOURCE = {"fixed": "редовна цена", "manual": "въведено на ръка", "excel": "от стария Excel",
           "assumed": "по първата известна цена"}
 
@@ -72,42 +73,44 @@ def expected_table(items: list[gaps.Expected], today: date) -> None:
     ui.html(ui.table(["Следваща фактура", ""], rows))
 
 
-SPIKES = {"electricity": ("Ток", "kWh", 1, 1, "Виж кой уред е работил повече."),
-          "water": ("Вода", "литра", 1000, 0, "Виж за теч."),
-          "hot_water": ("Топла вода", "kWh", 1, 1, "Виж за теч или сгрешен отчет.")}
+SPIKES = {"electricity": ("Ток", "kWh", "Виж кой уред е работил повече."),
+          "water": ("Вода", "m³", "Виж за теч."),
+          "hot_water": ("Топла вода", "MWh", "Виж за теч или сгрешен отчет.")}
 
 
 def spike_warnings(docs: list[dict], months: list[str], prop: str | None = None) -> None:
-    """„Вода, Люлин: през ноември 2026 по 300 литра на ден, а обичайно 200“. Мълчи, когато всичко е както обикновено."""
+    """„Вода, Люлин: през ноември 2026 са 12 m³, а обикновено са около 7“. Мълчи, когато всичко е наред."""
     names = ui.store().properties()
     found = [spike for p in names if prop in (None, p) for spike in insights.spikes(docs, p)]
     for x in found:
         if x.month in months[-2:]:  # спряна партида не напомня вечно
-            name, unit, times, digits, hint = SPIKES[x.what]
-            st.warning(f"**{name}, {names[x.property]}**: през {mm.label(x.month, full=True)} по "
-                       f"{num(times * x.now, digits)} {unit} на ден, а обичайно {num(times * x.usual, digits)}. {hint}",
-                       icon=":material/trending_up:")
+            name, unit, hint = SPIKES[x.what]
+            st.warning(f"**{name}, {names[x.property]}**: през {mm.label(x.month, full=True)} са {ui.measure(x.now, unit)}, "
+                       f"а обикновено са около {ui.measure(x.usual, unit)}. {hint}", icon=":material/trending_up:")
 
 
-def readings(uses: dict[str, usage.Use], unit: str) -> None:
-    """Показанията в началото и в края: потреблението може да се провери с фактурите и с уреда вкъщи."""
-    names, short = ui.store().properties(), "%d.%m.%y" if ui.is_phone() else "%d.%m.%Y"
+def last_invoice(d: dict, lines: list[usage.Line]) -> None:
+    """Последната фактура ред по ред, както е на хартията. Числата от графиката се сверяват на място."""
+    unit = d["unit"]
 
-    def number(value: float) -> str:
-        return num(value, 0 if float(value).is_integer() else 1)
+    def amount(value: float | None) -> str:
+        if value is None:
+            return ""
+        return num(value, ui.PLACES[unit] if unit != "m³" else 0 if abs(value - round(value)) < 0.005 else 2)
 
-    rows = []
-    for p, use in uses.items():
-        rows.append([f"<b>{escape(names[p])}</b>", f"{use.start:{short}}", f"{use.end:{short}}",
-                     f"<b>{number(use.qty)}</b>"])
-        for d in use.dials:
-            since = "" if d.start == use.start else f" от {d.start:%d.%m.%y}"
-            until = "" if d.end == use.end else f" до {d.end:%d.%m.%y}"
-            rows.append([f"<span class='b-muted'>{escape(d.name)}{since}{until}</span>", number(d.first), number(d.last),
-                         number(d.qty)])
-        if not use.dials:
-            rows.append(["<span class='b-muted'>по фактурите, още няма реален отчет</span>", "", "", ""])
-    ui.html(ui.table(["", "От", "До", unit], rows))
+    row = ui.line(f"last_{d['id']}")
+    leva = "" if d["currency"] == "EUR" else f", {num(d['total'])} лв."
+    kind = "" if d["doc_type"] == INVOICE else f"{DOC_TYPES[d['doc_type']].lower()} "
+    row.html(f"<b>Последната фактура</b><br><small class='b-muted'>{ui.period(d['period_start'], d['period_end'])}, "
+             f"{kind}№ {d['number']}{leva}</small>", width="stretch")
+    _pdf_button(row, d)
+    row.html(f"<div class='b-r b-strong'>{eur(d['total_eur'])}</div>", width="content")
+
+    dials, money = any(x.old is not None for x in lines), any(x.amount is not None for x in lines)
+    body = [[escape(x.name), *([num(v, 0) if v is not None else "" for v in (x.old, x.new)] if dials else []), amount(x.qty),
+             *([eur(x.amount) if x.amount is not None else ""] if money else [])] for x in lines]
+    body.append(["Общо", *(["", ""] if dials else []), amount(d["consumption"]), *([eur(d["total_eur"])] if money else [])])
+    ui.html(ui.table(["", *(["Старо", "Ново"] if dials else []), unit, *(["С ДДС"] if money else [])], body, total=True))
 
 
 # ---------- договори и телефон ----------
@@ -124,7 +127,7 @@ def contract_warnings(today: date) -> None:
     for c in contracts.ending(everyone, today):
         if contracts.is_urgent(everyone, c, today):
             tense = "изтече" if c["expires"] < today else "изтича"
-            page = "Телефон" if c["service"] == "phone" else "Постоянни разходи"
+            page = PAGE_OF.get(c["service"], "Постоянни разходи")
             st.warning(f"**{contract_name(c, names)}**: договорът {tense} на {ui.long_day(c['expires'])} "
                        f"({contracts.left(c['expires'], today)}). Новият се въвежда в „{page}“.",
                        icon=":material/event_busy:")
@@ -188,9 +191,12 @@ def _month_details(month: str, prop: str | None) -> None:
             for d in mine:
                 _pdf_button(line, d)
             line.html(f"<div class='b-r'>{eur(part['amount'].sum())}</div>", width=80)
-    if missing := ui.missing_invoices(book, [month], prop):
+    absent = ui.without_invoice(book, [month], prop)
+    if missing := [g for g in absent if not g.awaited]:
         st.markdown("**Липсва фактура**")
         missing_rows(missing, "month")
+    if waiting := [ui.pair_name(g.property, g.service, names, prop) for g in absent if g.awaited]:
+        st.caption(f"Още се чака: {'; '.join(waiting)}.")
 
 
 def _compared(book: Ledger, month: str, prop: str | None) -> str:
