@@ -49,7 +49,7 @@ def with_invoices(seeded, as_text):
         ]
         if m != "2026-02":  # една липсваща фактура
             texts.append(f.voda(f"01000000{i}", start, end, 6, issued=end, due=end,
-                                meters=[("10000001", start, 10, "реален", end, 16, "реален")]))
+                                meters=[("10000001", start, 6 * i, "реален", end, 6 * i + 6, "реален")]))
     start, end = date(2026, 10, 5), date(2026, 11, 25)
     texts.append(f.voda("0200000001", start, end, 2, issued=end, due=end, account="2000000002", address=f.OVCHA))
     texts.append(f.electrohold("0500000001", date(2026, 11, 1), date(2026, 11, 30), issued=end, due=end,
@@ -86,6 +86,44 @@ def test_with_invoices(with_invoices, page, apartment, period):
     open_page(page, apartment=apartment, period=period)
 
 
+def html(app: AppTest) -> str:
+    return " ".join(h.proto.body for h in app.get("html"))
+
+
+def test_every_number_says_which_flat_it_is_for(with_invoices):
+    """При „Всички“ страницата показваше само първия апартамент, без да го казва."""
+    app = open_page("views/usage.py")
+    shown = html(app)
+    assert "Люлин<b>197 литра на ден</b>" in shown and "Овча купел<b>38 литра на ден</b>" in shown  # 72 m³ / 365, 2 / 52
+    assert "Топлофикация, Люлин" in shown  # парно има само там
+    shown = html(open_page("views/usage.py", apartment="Овча купел"))
+    assert "Вода, Овча купел" in shown and "38 литра</b>" in shown and "Топлофикация" not in shown
+
+
+def test_choice_of_flat_follows_to_the_next_page(with_invoices):
+    """Отворена по адрес (или презаредена) страница, после друга от менюто."""
+    app = AppTest.from_file(APP, default_timeout=30)
+    app.query_params["apartment"], app.query_params["period"] = "Люлин", "2026"
+    app.run().switch_page("views/usage.py").run()
+    assert not app.exception and "Вода, Люлин" in html(app)
+    assert {g.key: g.value for g in app.get("button_group") if g.key in ("apartment", "period")} == {
+        "apartment": "Люлин", "period": "2026"}
+
+
+def test_new_flat_is_not_mistaken_for_a_price_rise(with_invoices):
+    shown = html(open_page(PAGES[0]))
+    assert "от 12 пълни месеца, с Овча купел:" in shown and "с Овча купел за цялата година" in shown
+
+
+def test_unusual_consumption_is_on_the_dashboard(with_invoices):
+    ingest.ingest_many(Store(), [("теч.pdf", f.voda(
+        "0100000099", date(2026, 12, 1), date(2026, 12, 31), 31, issued=date(2026, 12, 31), due=date(2027, 1, 20),
+        meters=[("10000001", date(2026, 12, 1), 168, "реален", date(2026, 12, 31), 199, "реален")]).encode())])
+    app = open_page(PAGES[0])
+    (warning,) = [w.value for w in app.warning if "обичайно" in w.value]
+    assert "Вода, Люлин" in warning and "1 000 литра" in warning.replace(ui.NBSP, " ") and "обичайно 196" in warning
+
+
 def test_overview_tells_what_is_missing(with_invoices):
     app = open_page(PAGES[0], period="2026")
     assert app.title[0].value == "Ноември 2026"
@@ -106,6 +144,28 @@ def test_month_window(with_invoices, month, apartment):
     window = " ".join(m.value for m in app.markdown)
     if apartment != "ovcha_kupel":
         assert ("Липсва фактура" in window) == (month == "2026-02")
+
+
+def test_month_window_tells_that_the_forecast_was_settled(home, as_text):
+    """Две прогнозни фактури по 10 m³ и кредитно известие: на водомера са 15 m³ за трите месеца."""
+    def bill(n, month, m3, since, old, kind, new, new_kind):
+        start, end = mm.bounds(month)
+        return f.voda(f"010000000{n}", start, end, m3, issued=end, due=end, meters=[
+            ("10000001", since or start, old, kind, end, new, new_kind)])
+    texts = [bill(1, "2026-08", 10, None, 100, "реален", 110, "изчислен"),
+             bill(2, "2026-09", 10, None, 110, "изчислен", 120, "изчислен"),
+             bill(3, "2026-10", -5, date(2026, 8, 1), 100, "реален", 115, "реален")]
+    ingest.ingest_many(Store(), [(f"{i}.pdf", t.encode()) for i, t in enumerate(texts)])
+    for month, told in (("2026-08", "фактура № 0100000001 за 21,00"), ("2026-10", "фактура № 0100000003 за −10,50")):
+        app = open_month(month)
+        assert not app.exception and told in html(app) and "след изравняване" in html(app)
+    assert "по реалния отчет в № 0100000003" in html(open_month("2026-09"))
+
+
+def open_month(month: str) -> AppTest:
+    app = AppTest.from_file(APP, default_timeout=30)
+    app.session_state["month_monthly"] = month
+    return app.run()
 
 
 def test_missing_amount_is_written_from_its_row(with_invoices):
@@ -235,6 +295,17 @@ def test_phone_month_is_written_from_the_phone_page(with_invoices):
     app.text_input(key="phone_paid_2025-11_1").set_value("22 лв").run()
     app.button(key="phone_save").click().run()
     assert Store().overrides()[("phone", "common", "2025-11")] == 11.25
+
+
+def test_phone_page_has_no_years_before_the_contract(with_invoices):
+    """Нулите за старите години са въведени от човек, за да ги махне. Вече ги няма и без тях."""
+    Store().set_overrides({("phone", "common", m): 0.0 for m in mm.span("2025-06", "2025-12")})
+    Store().save_contract("phone", "common", "Yettel", date(2026, 4, 16), date(2028, 4, 15))
+    app = open_page("views/phone.py")
+    years = [e.value["Година"].tolist() for e in app.dataframe if "Година" in e.value]
+    assert years == [[str(y) for y in range(date.today().year, 2025, -1)]]
+    assert "за 24 месеца" in html(app)
+    assert not any("2025" in c.value for c in app.caption)
 
 
 def test_phone_month_is_written_from_the_dashboard(with_invoices):

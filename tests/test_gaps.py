@@ -103,8 +103,8 @@ def test_amount_by_hand_gives_way_to_the_invoice(store, load, water):
     assert book.total("2024-08") == 13.5 and not book.replaced and not book.missing
     load(hidden)
     book = ledger.build(store.documents(), expenses=by_hand, today=TODAY)
-    real = store.find_document("sofiyska_voda", "0100000003")["total"]
-    assert book.total("2024-08") == pytest.approx(real) and book.replaced == by_hand
+    assert book.replaced == by_hand and set(book.rows["source"]) == {"pdf"}
+    assert book.rows["amount"].sum() == pytest.approx(sum(d["total_eur"] for d in store.documents()))
 
 
 def coming(store, today):

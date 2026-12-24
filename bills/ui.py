@@ -6,6 +6,7 @@ import time
 from collections.abc import Callable
 from datetime import date
 from html import escape
+from itertools import zip_longest
 from pathlib import Path
 
 import pandas as pd
@@ -62,8 +63,8 @@ def signed(value: float, digits: int = 2, unit: str = "€") -> str:
     return f"{plus}{body}{NBSP}{unit}"
 
 
-def percent(now: float, before: float) -> str:
-    return signed(100 * (now / before - 1), 0, "%").replace(NBSP, "") if before > 0 else ""
+def percent(now: float, before: float, digits: int = 0) -> str:
+    return signed(100 * (now / before - 1), digits, "%").replace(NBSP, "") if before > 0 else ""
 
 
 def parse_amount(text: str) -> float | None:
@@ -128,7 +129,7 @@ def _ledger(revision: int, excel_key: tuple, today: date) -> ledger.Ledger:
     s = store()
     return ledger.build(
         s.documents(), s.recurring(), s.overrides(), s.taxes(), s.expenses(),
-        excel=excel()[0] if excel_key else None, today=today)
+        excel=excel()[0] if excel_key else None, today=today, agreements=s.contracts())
 
 
 def _excel_key() -> tuple:
@@ -241,11 +242,12 @@ def bars(rows: list[tuple[str, float, str]]) -> str:
     return f'<div class="b-bars">{cells}</div>'
 
 
-def stats(items: list[tuple[str, str, str]]) -> str:
-    """(име, стойност, пояснение)"""
+def stats(items: list[tuple[str, str, str]], colors: list[str] | None = None) -> str:
+    """(име, стойност, пояснение); colors: цветът, с който всяко от имената е на графиката до него."""
+    marks = [f'<span class="b-key" style="background:{c}"></span>' for c in colors or ()]
     return '<div class="b-stats">' + "".join(
-        f"<div>{escape(label)}<b>{escape(value)}</b><small>{escape(note)}</small></div>"
-        for label, value, note in items) + "</div>"
+        f"<div>{mark}{escape(label)}<b>{escape(value)}</b><small>{escape(note)}</small></div>"
+        for mark, (label, value, note) in zip_longest(marks, items, fillvalue="")) + "</div>"
 
 
 def table(header: list[str], rows: list[list[str]], total: bool = False, text: bool = False) -> str:
@@ -267,7 +269,7 @@ def service_name(service: str) -> str:
 
 
 def chart_card(title: str, fig, data: pd.DataFrame, name: str, caption: str | None = None, alt: str = "",
-               on_month: Callable[[str], None] | None = None, months: list[str] | None = None) -> None:
+               on_month: Callable[[str], None] | None = None, months: list[str] | None = None, digits: int = 2) -> None:
     """Всяка графика има и таблица със същите числа. on_month(месец) се вика при клик върху колоната му."""
     card = st.card(title, caption=caption)
     view = card.header_extras.segmented_control(
@@ -275,10 +277,19 @@ def chart_card(title: str, fig, data: pd.DataFrame, name: str, caption: str | No
         key=f"view_{name}", label_visibility="collapsed")
     with card:
         if view == "Таблица":
-            st.dataframe(data, width="stretch", key=f"table_{name}",
-                         column_config={c: st.column_config.NumberColumn(format="%.2f") for c in data.columns})
+            _table(data, name, digits)
         else:
             _plot(fig, name, alt or title, on_month, months)
+
+
+def _table(data: pd.DataFrame, name: str, digits: int) -> None:
+    """Числата са като навсякъде другаде: с десетична запетая и празно, където няма данни."""
+    text = pd.DataFrame({c: ["" if pd.isna(v) else num(v, digits) for v in data[c]] for c in data}, index=data.index)
+    longest = max((len(str(label)) for label in text.index), default=0)
+    height = 38 + 35 * len(text) if len(text) <= 16 else 38 + 35 * 16 + 17  # половин ред подсказва, че има още
+    st.dataframe(text, width="stretch", height=height, key=f"table_{name}",
+                 column_config={"_index": st.column_config.TextColumn(width=24 + 8 * longest),
+                                **{c: st.column_config.TextColumn(alignment="right") for c in text}})
 
 
 def _plot(fig, name: str, alt: str, on_month: Callable[[str], None] | None, months: list[str] | None) -> None:
@@ -302,26 +313,44 @@ def _plot(fig, name: str, alt: str, on_month: Callable[[str], None] | None, mont
 LAST_12, ALL_TIME = "12 месеца", "Всичко"
 
 
+def _carry(choices: dict[str, list[str]]) -> None:
+    """Пренася избора от предишната страница, преди да са нарисувани полетата.
+
+    Streamlit го прави сам, но само за избор с клик. След презареждане или отваряне по адрес „Люлин“ в таблото ставаше
+    „Всички“ в „Потребление“. Изборът влиза и в адреса, за да остане след ново презареждане.
+    """
+    state = st.session_state
+    if state.get("filters_visit") == state.get("visit"):
+        return
+    kept = {k: v for k, options in choices.items() if (v := state.get(f"kept_{k}")) in options and k not in st.query_params}
+    state.update(kept)
+    if chosen := {k: v for k, v in kept.items() if v != choices[k][0]}:
+        st.query_params.update(chosen)
+
+
 def filters(book: ledger.Ledger, *, apartments: bool = True,
             services: bool = False) -> tuple[str | None, list[str], ledger.Ledger]:
-    """Един ред филтри над страницата: (апартамент, месеци, книга само с избраните разходи).
-
-    Изборът е в адреса, така че се пази между страниците.
-    """
+    """Един ред филтри над страницата: (апартамент, месеци, книга само с избраните разходи)."""
     names = {name: k for k, name in store().properties().items()}
-    years = sorted({m[:4] for m in book.months}, reverse=True)
-    apartment = "Всички"
+    choices = {"apartment": ["Всички", *names]} if apartments else {}
+    choices["period"] = [LAST_12, *sorted({m[:4] for m in book.months}, reverse=True), ALL_TIME]
+    _carry(choices)
+
+    def choice(label: str, key: str) -> str:
+        value = st.segmented_control(label, choices[key], default=choices[key][0], required=True, wrap=True, key=key,
+                                     bind="query-params", label_visibility="collapsed")
+        st.session_state[f"kept_{key}"] = value
+        return value
+
     with st.container(horizontal=True, vertical_alignment="center", gap="medium"):
-        if apartments:
-            apartment = st.segmented_control("Апартамент", ["Всички", *names], default="Всички", required=True, wrap=True,
-                                             key="apartment", bind="query-params", label_visibility="collapsed")
-        period = st.segmented_control("Период", [LAST_12, *years, ALL_TIME], default=LAST_12, required=True, wrap=True,
-                                      key="period", bind="query-params", label_visibility="collapsed")
+        apartment = choice("Апартамент", "apartment") if apartments else "Всички"
+        period = choice("Период", "period")
         if services:
             present = {SERVICES[s]: s for s in SERVICES if s in set(book.rows["service"])}
             chosen = st.multiselect("Разходи", list(present), placeholder="Всички разходи", key="services",
                                     bind="query-params", label_visibility="collapsed", width=220)
             book = book.only([present[name] for name in chosen]) if chosen else book
+    st.session_state["filters_visit"] = st.session_state.get("visit")
     if period == LAST_12:
         months = mm.span(mm.add(book.months[-1], -11), book.months[-1])
     elif period == ALL_TIME:
@@ -388,13 +417,14 @@ def notices(book: ledger.Ledger, months: list[str], prop: str | None) -> None:
         st.caption(f":material/info: Фактурите започват по-късно: {'; '.join(late)}. "
                    "По-ранните месеци са без тази сметка и не влизат в средното.")
     rows = book.select(prop, months)
-    assumed = rows[(rows["source"] == "assumed") & (rows["service"] != "tax")]
-    if len(assumed):
-        services = ", ".join(service_name(s) for s in SERVICES if s in set(assumed["service"]))
-        st.caption(f":material/info: {services}: до {mm.label(assumed['month'].max(), full=True)} няма въведени суми "
+    known_taxes = book.rows[(book.rows["service"] == "tax") & (book.rows["source"] != "assumed")]["month"]
+    assumed = rows[rows["source"] == "assumed"]
+    later = (assumed["service"] == "tax") & (assumed["month"] > known_taxes.max() if len(known_taxes) else False)
+    if len(early := assumed[~later]):
+        services = ", ".join(service_name(s) for s in SERVICES if s in set(early["service"]))
+        st.caption(f":material/info: {services}: до {mm.label(early['month'].max(), full=True)} няма въведени суми "
                    "и е приета първата известна.")
-    guessed = sorted({m[:4] for m in rows[(rows["service"] == "tax") & (rows["source"] == "assumed")]["month"]})
-    if guessed:
+    if guessed := sorted({m[:4] for m in assumed[later]["month"]}):
         st.caption(f":material/info: Данъците за {', '.join(guessed)} още не са въведени, "
                    "ползвам последните известни. Въвеждат се в „Постоянни разходи“.")
 

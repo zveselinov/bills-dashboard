@@ -267,7 +267,7 @@ def _contract_form(service: str, prop: str, contract: dict | None) -> None:
     if wrong:
         st.error("Договорът изтича преди да е подписан. Провери датите.")
     elif expires:
-        term = f"Срок {contracts.whole_months(signed, expires)} месеца. " if signed else ""
+        term = f"Срок {contracts.term(signed, expires)} месеца. " if signed else ""
         st.markdown(f"{term}Изтича на {ui.long_day(expires)}, **{contracts.left(expires, today)}**.")
     if price is not None and price != old:
         st.caption(f"Новата такса важи от {mm.label(start, full=True)}. По-старите месеци не се променят.")

@@ -4,7 +4,7 @@ from datetime import date
 import pandas as pd
 import pytest
 
-from bills import contracts, forms, insights, phone
+from bills import contracts, forms, insights, ledger, phone
 from bills import months as mm
 
 D = date
@@ -47,6 +47,56 @@ def test_old_excel_fills_only_the_years_before_the_price():
         (10.0, "assumed"), (8.5, "excel"), (9.0, "manual"), (10.0, "fixed")]
     assert phone.payments([], {}, old, "2023-01", TODAY)["2023-02"].amount == 8.5
     assert phone.payments([], {}, None, "2023-01", TODAY) == {}
+
+
+CONTRACT = {"id": 1, "service": "phone", "property": "common", "operator": "Yettel", "signed": D(2025, 4, 16),
+            "expires": D(2027, 4, 15), "note": ""}
+
+
+def test_years_before_the_contract_are_not_shown():
+    """Таблото е от 2023, договорът от 2025. Нулите за 2023 и 2024 само са казвали „тогава го нямаше“."""
+    zeros = {("phone", "common", m): 0.0 for m in mm.span("2023-05", "2024-12")}
+    entered = {**zeros, **paid(_2025_09=12.5)}
+    first = phone.beginning([CONTRACT], "2023-05")
+    out = phone.payments(PRICE, entered, None, first, TODAY)
+    assert (first, min(out)) == ("2025-01", "2025-01") and sum(p.amount for m, p in out.items() if m < "2026") == 122.5
+    assert min(phone.payments(PRICE, entered, None, "2023-05", TODAY)) == "2025-01"  # и без договор
+    assert min(phone.payments(PRICE, {}, None, first, TODAY)) == "2025-01"           # и без нулите
+    older = phone.payments(PRICE, {**entered, **paid(_2024_03=9.0)}, None, first, TODAY)
+    assert [m for m in older if m < "2025"] == ["2024-03"]                           # истинска сума си остава
+
+
+def test_free_month_is_shown_as_zero():
+    out = phone.payments(PRICE, paid(_2026_03=0.0), None, "2026-01", TODAY)
+    assert out["2026-03"].amount == 0 and out["2026-02"].amount == 10
+
+
+def test_dashboard_has_no_phone_before_the_contract():
+    power = {"month": "2023-05", "property": "common", "service": "phone", "amount": 0.0}
+    book = ledger.build([], PRICE, expenses=[{**power, "service": "other", "label": "", "amount": 1.0}],
+                        agreements=[CONTRACT], today=TODAY)
+    mine = book.rows[book.rows["service"] == "phone"]
+    assert book.months[0] == "2023-05" and mine["month"].min() == "2025-01"
+
+
+def test_price_is_valid_from_the_day_of_the_contract(store):
+    """Цената е въведена с начало 2026, договорът е от април 2025: платеното над него през 2025 вече се вижда."""
+    store.set_tariff("phone", "common", 10.0, "month", "2026-01", backfill=True)
+    store.save_contract("phone", "common", "Yettel", D(2025, 4, 16), D(2027, 4, 15))
+    assert [r["valid_from"] for r in store.recurring()] == ["2025-04"]
+    store.save_contract("phone", "common", "A1", D(2022, 3, 1), D(2024, 3, 1))  # старият договор е бил с друга цена
+    assert [r["valid_from"] for r in store.recurring()] == ["2025-04"]
+    out = phone.payments(store.recurring(), paid(_2025_09=12.5), None, "2025-01", TODAY)
+    assert out["2025-09"].extra == 2.5 and (out["2025-03"].source, out["2025-04"].source) == ("assumed", "fixed")
+    store.set_tariff("phone", "common", 12.0, "month", "2027-04")
+    store.save_contract("phone", "common", "Yettel", D(2026, 5, 1), D(2028, 5, 1))
+    assert [r["valid_from"] for r in store.recurring()] == ["2025-04", "2027-04"]  # по-късен договор не мести нищо
+
+
+def test_price_that_was_not_paid_before_stays_where_it_is(store):
+    store.set_tariff("phone", "common", 10.0, "month", "2026-01")
+    store.save_contract("phone", "common", "Yettel", D(2025, 4, 16), D(2027, 4, 15))
+    assert [r["valid_from"] for r in store.recurring()] == ["2026-01"]
 
 
 @pytest.mark.parametrize("months, asked", [
@@ -131,3 +181,8 @@ def test_same_day_after_some_months():
     assert mm.later(D(2025, 1, 31), 1) == D(2025, 2, 28) and mm.later(D(2025, 3, 14), 24) == D(2027, 3, 14)
     assert contracts.whole_months(D(2025, 3, 14), D(2027, 3, 14)) == 24
     assert contracts.whole_months(D(2025, 3, 14), D(2027, 3, 13)) == 23
+
+
+def test_last_day_of_the_contract_counts():
+    assert contracts.term(D(2025, 4, 16), D(2027, 4, 15)) == contracts.term(D(2025, 4, 16), D(2027, 4, 16)) == 24
+    assert contracts.term(D(2025, 4, 16), D(2027, 4, 14)) == 23

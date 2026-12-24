@@ -22,7 +22,8 @@ from .store import Store
 def _book(store: Store) -> tuple[ledger.Ledger, list[dict]]:
     docs = store.documents()
     excel = legacy_excel.load()[0] if store.get_meta("use_excel", "1") == "1" else None
-    return ledger.build(docs, store.recurring(), store.overrides(), store.taxes(), store.expenses(), excel=excel), docs
+    return ledger.build(docs, store.recurring(), store.overrides(), store.taxes(), store.expenses(), excel=excel,
+                        agreements=store.contracts()), docs
 
 
 WORD = {ingest.NEW: "НОВА", ingest.KNOWN: "OK", ingest.DUPLICATE: "ИМА", ingest.ERROR: "ГРЕШКА"}
@@ -79,7 +80,7 @@ def main() -> int:
     names = store.properties()
     if args.command == "export":
         args.target.write_bytes(export.to_excel(book, docs, names, store))
-        print(f"{args.target}: {len(book.rows)} реда, {len(docs)} фактури")
+        print(f"{args.target}: {len(export.ledger_frame(book, names))} реда, {len(docs)} фактури")
         return 0
 
     month = book.last_complete()

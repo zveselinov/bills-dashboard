@@ -5,7 +5,9 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import date
 
-from . import contracts
+import pandas as pd
+
+from . import contracts, usage
 from . import months as mm
 from .config import PROVIDERS, RECURRING, SERVICES
 from .ledger import ACTIVE_MONTHS, Ledger, group_recurring, monthly_amount, tariff_for, tax_amount
@@ -51,14 +53,25 @@ def year_over_year(ledger: Ledger, months: list[str], prop: str | None = None) -
         before, now = float(old_rows["amount"].sum()), float(new_rows["amount"].sum())
         q0, q1 = float(old_rows["qty"].sum()), float(new_rows["qty"].sum())
         average = before / q0 if q0 > 0 else 0.0
-        usage = 0.0
-        for m in pairs:
-            old = by_month[mm.add(m, -12)]
-            priced = old.dropna(subset=["price"])
-            price = float(priced.loc[priced["qty"].abs().idxmax(), "price"]) if len(priced) else average
-            usage += (float(by_month[m]["qty"].sum()) - float(old["qty"].sum())) * price
-        out.append(Change(p, service, pairs, before, now, q0, q1, usage, now - before - usage))
+        used = sum(_from_usage(by_month[mm.add(m, -12)], by_month[m], average) for m in pairs)
+        out.append(Change(p, service, pairs, before, now, q0, q1, used, now - before - used))
     return sorted(out, key=lambda c: -abs(c.diff))
+
+
+def _from_usage(old: pd.DataFrame, new: pd.DataFrame, average: float) -> float:
+    """Колко € идват от различното количество, по цените отпреди година.
+
+    Дневната и нощната тарифа се сравняват поотделно: повече дневен ток вместо нощен не е поскъпване.
+    average: цената, ако за някоя част не се знае. Ръчно вписана сума няма количество и не казва нищо за него.
+    """
+    if old["qty"].isna().all() or new["qty"].isna().all():
+        return 0.0
+    more = new.groupby("part")["qty"].sum().sub(old.groupby("part")["qty"].sum(), fill_value=0.0)
+    priced = old.dropna(subset=["price"])
+    rates = priced.loc[priced["qty"].abs().groupby(priced["part"]).idxmax()].set_index("part")["price"]
+    if set(more.index) <= set(rates.index):
+        return float((more * rates.reindex(more.index)).sum())
+    return float(more.sum()) * (float(rates.iloc[0]) if len(rates) == 1 else average)
 
 
 @dataclass
@@ -74,16 +87,27 @@ class HeatingMonth:
 
 
 def heating_months(docs: list[dict], prop: str) -> list[HeatingMonth]:
-    """Само месеци с реален отчет: при прогнозните киловатчасовете не са твои."""
+    """Само месеци с реален отчет: при прогнозните киловатчасовете не са твои. С поправките от известията."""
+    kwh = usage.heating(docs, prop).heating
     out = []
     for d in docs:
-        det = d["details"]
-        if d["property"] != prop or d["provider"] != "toplofikacia" or det.get("report") != "real":
-            continue
-        kwh = 1000 * sum(det.get(f"{k}_mwh") or 0.0 for k in ("heating", "building", "common"))
-        if kwh and det.get("degree_days"):
-            out.append(HeatingMonth(mm.of(d["period_end"]), kwh, det["degree_days"], det.get("temp_c")))
+        det, month = d["details"], mm.of(d["period_end"])
+        if (d["property"] == prop and d["provider"] == "toplofikacia" and det.get("report") == "real"
+                and det.get("degree_days") and kwh.get(month)):
+            out.append(HeatingMonth(month, kwh[month], det["degree_days"], det.get("temp_c")))
     return sorted(out, key=lambda h: h.month)
+
+
+def heating_split(docs: list[dict], change: Change) -> tuple[float, float] | None:
+    """Колко от промяната на парното е от топлата вода и колко от отоплението, €. None, ако за някой месец не се знае."""
+    heat = usage.heating(docs, change.property)
+    before = [mm.add(m, -12) for m in change.months]
+    if any(heat.undivided_cost.get(m) for m in [*change.months, *before]):
+        return None
+
+    def more(cost: dict[str, float]) -> float:
+        return sum(cost.get(m, 0.0) for m in change.months) - sum(cost.get(m, 0.0) for m in before)
+    return more(heat.hot_water_cost), more(heat.heating_cost)
 
 
 def upcoming(docs: list[dict], today: date, prop: str | None = None) -> list[dict]:
@@ -118,6 +142,53 @@ def _discount(d: dict, today: date) -> Discount | None:
         return None
     share = 1 - d["details"].get("fee_net", 0.0) / d["net"] if d["net"] else 1.0
     return Discount(until, terms["percent"], d["total_eur"] * share * terms["percent"] / 100)
+
+
+# ---------- необичайно потребление: теч, забравен уред, сгрешен отчет ----------
+
+SPIKE = 1.4        # толкова пъти над обичайното
+SPIKE_MONTHS = 6   # от поне толкова месеца се съди какво е обичайно
+LEAST = {"electricity": 1.5, "water": 0.05, "hot_water": 2.0}  # по-малка разлика на ден (kWh, m³) не си струва тревогата
+
+
+@dataclass(frozen=True)
+class Spike:
+    property: str
+    what: str     # electricity, water, hot_water
+    month: str
+    now: float    # на ден
+    usual: float  # средно на ден за предишните 12 месеца
+
+
+def spikes(docs: list[dict], prop: str) -> list[Spike]:
+    """Последният месец на тока, водата и топлата вода, ако е доста над обичайното. Отоплението зависи от времето.
+
+    На третия висок месец поред мълчи: това вече е новото обичайно, а не изненада.
+    """
+    power, water, heat = usage.electricity(docs, prop), usage.water_months(docs, prop), usage.heating(docs, prop)
+    series = {"electricity": ({m: v + power.night[m] for m, v in power.day.items()}, power.days),
+              "water": ({m: v for m, v in water.used.items() if m not in water.forecast}, water.days),
+              "hot_water": (heat.hot_water, {m: mm.days_in(m) for m in heat.hot_water})}
+
+    def spike(what: str, month: str) -> Spike | None:
+        qty, days = series[what]
+        before = [m for m in qty if mm.add(month, -12) <= m < month]
+        if month not in qty or len(before) < SPIKE_MONTHS:
+            return None
+        now, usual = qty[month] / days[month], sum(qty[m] for m in before) / sum(days[m] for m in before)
+        return Spike(prop, what, month, now, usual) if now >= SPIKE * usual and now - usual >= LEAST[what] else None
+
+    def told(what: str, month: str, last: str) -> bool:
+        """Вече е предупредено. Месеци от един и същи отчет на водомера се узнават наведнъж, а не един след друг."""
+        same = what == "water" and water.known_on.get(month) == water.known_on[last]
+        return spike(what, month) is not None and not same
+
+    out = []
+    for what, (qty, _) in series.items():
+        last = max(qty, default="")
+        if last and (found := spike(what, last)) and not all(told(what, mm.add(last, -i), last) for i in (1, 2)):
+            out.append(found)
+    return out
 
 
 @dataclass
@@ -161,11 +232,20 @@ def average_month(ledger: Ledger, prop: str, months: list[str]) -> tuple[float, 
     return (sum(totals) / len(totals), len(totals)) if totals else (0.0, 0)
 
 
-def next_year(ledger: Ledger, recurring: list[dict], taxes: list[dict], prop: str | None = None) -> float | None:
-    """Следващите 12 месеца: токът, водата и парното както през последната година, постоянните по вече известните цени.
+def at_current_prices(rows: pd.DataFrame) -> float:
+    """Колко биха стрували същите количества по последната известна цена. Таксите остават, каквито са били."""
+    priced = rows.dropna(subset=["price"]).sort_values("month")
+    latest = priced.groupby("part")["price"].last()
+    dearer = priced["qty"] * (priced["part"].map(latest) - priced["price"])
+    return float(rows["amount"].sum() + dearer.sum())
 
-    Сметка само с два месеца данни влиза с дванайсет такива. Това не важи за парното: два зимни месеца не са година,
-    затова без пълни 12 месеца парно прогноза няма. Еднократните разходи не се повтарят.
+
+def next_year(ledger: Ledger, recurring: list[dict], taxes: list[dict], prop: str | None = None) -> float | None:
+    """Следващите 12 месеца: ток, вода и парно колкото през последната година, но по сегашните цени.
+
+    Постоянните разходи са по вече известните цени за всеки месец, еднократните не се повтарят. Сметка само с два месеца
+    данни влиза с дванайсет такива. Това не важи за парното: два зимни месеца не са година, затова без пълни 12 месеца
+    парно прогноза няма.
     """
     last = ledger.months[-1]
     past, ahead = mm.span(mm.add(last, -11), last), mm.span(mm.add(last, 1), mm.add(last, 12))
@@ -178,7 +258,7 @@ def next_year(ledger: Ledger, recurring: list[dict], taxes: list[dict], prop: st
         if service == "heating" and len(known) < 12:
             return None
         mine = rows[(rows["property"] == p) & (rows["service"] == service) & rows["month"].isin(known)]
-        total += 12 * float(mine["amount"].sum()) / len(known)
+        total += 12 * at_current_prices(mine) / len(known)
     for (p, service), tariffs in group_recurring(recurring).items():
         if prop in (None, p) and service in ledger.services:
             total += sum(monthly_amount(tariff_for(tariffs, m)[0]) for m in ahead)

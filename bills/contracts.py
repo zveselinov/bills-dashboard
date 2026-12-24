@@ -29,6 +29,19 @@ def following(contracts: list[dict], contract: dict) -> dict | None:
     return next(iter(mine[mine.index(contract) + 1:]), None)
 
 
+def beginnings(contracts: list[dict]) -> dict[tuple[str, str], str]:
+    """(апартамент, услуга) -> януари на годината, в която е подписан първият договор.
+
+    Оттам нататък се смята приетата цена. По-старите години са само въведеното за тях.
+    """
+    out: dict[tuple[str, str], str] = {}
+    for c in contracts:
+        if c["signed"]:
+            pair, year = (c["property"], c["service"]), f"{c['signed'].year}-01"
+            out[pair] = min(out.get(pair, year), year)
+    return out
+
+
 def operator_in(contracts: list[dict], service: str, prop: str, month: str) -> str:
     """С кого е бил договорът през месеца. Без дата на подписване за минали месеци не се знае."""
     last_day = mm.bounds(month)[1]
@@ -51,6 +64,11 @@ def is_urgent(contracts: list[dict], contract: dict, today: date) -> bool:
 
 def whole_months(start: date, end: date) -> int:
     return (end.year - start.year) * 12 + end.month - start.month - (end.day < start.day)
+
+
+def term(signed: date, expires: date) -> int:
+    """За колко месеца е договорът. Последният ден влиза: 16.04.2025 – 15.04.2027 са 24 месеца, а не 23."""
+    return whole_months(signed, expires + timedelta(days=1))
 
 
 def left(expires: date, today: date) -> str:

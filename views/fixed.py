@@ -144,7 +144,7 @@ if groups:
 # ---------- данъци ----------
 
 with st.card("Данъци", caption=f"Въведи сумите за {today.year + 1} в колоната ѝ, когато излязат. "
-             "Дотогава се ползват последните известни."):
+             "Празна година се смята по най-близката въведена."):
     known_years = [y for i in taxes for y in i["amounts"]]
     tax_years = list(range(min([*known_years, today.year - 1]), today.year + 2))
     frame = pd.DataFrame([[i["label"], i["reference"], names[i["property"]], *(i["amounts"].get(y) for y in tax_years)]

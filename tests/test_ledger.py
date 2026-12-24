@@ -145,6 +145,21 @@ def test_taxes(two_flats):
     assert ledger.tax_amount({"amounts": {2026: 48.0, 2027: 0.0}}, 2027) == (0.0, False)
 
 
+def test_taxes_before_the_first_entered_year_are_assumed(store, load):
+    """Въведена е само 2026. Без това 2025 изглежда по-евтина, макар че данък е имало."""
+    for year in (2025, 2026):
+        end = D(year, 12, 3)
+        load(f.electrohold(f"040000{year}", D(year, 11, 4), end, issued=end, due=end))
+    load(f.voda("0100000001", D(2026, 10, 5), D(2026, 11, 4), 2, issued=TODAY, due=TODAY, account="2000000002",
+                address=f.OVCHA))
+    taxes = [{"property": p, "amounts": {2026: 12.0}} for p in ("lyulin", "common", "ovcha_kupel")]
+    book = ledger.build(store.documents(), taxes=taxes, today=TODAY)
+    tax = book.rows[book.rows["service"] == "tax"].set_index(["property", "month"])["source"]
+    assert (tax["lyulin", "2025-11"], tax["lyulin", "2026-01"]) == ("assumed", "fixed")
+    assert tax["common", "2025-12"] == "assumed"
+    assert ("ovcha_kupel", "2025-12") not in tax and tax["ovcha_kupel", "2026-01"] == "fixed"  # през 2025 още го е нямало
+
+
 def test_excel_only_fills_the_gaps(two_flats):
     def old(month, service, value, prop="lyulin"):
         return {"month": month, "property": prop, "service": service, "amount": value, "qty": None}

@@ -63,24 +63,28 @@ def label(month: str, full: bool = False) -> str:
     return f"{MONTHS_FULL[m - 1]} {y}" if full else f"{MONTHS_SHORT[m - 1]} {str(y)[2:]}"
 
 
-def day_split(start: date, end: date) -> dict[str, float]:
-    """Каква част от дните на периода попада във всеки месец."""
-    total = (end - start).days + 1
-    out = {}
-    for month in span(of(start), of(end)):
-        lo, hi = bounds(month)
-        out[month] = ((min(end, hi) - max(start, lo)).days + 1) / total
-    return out
+def days(start: date, end: date) -> int:
+    """Колко дни са от start до end, включително и двата."""
+    return (end - start).days + 1
 
 
-def spread(start: date, end: date) -> dict[str, float]:
-    """Кой месец носи разхода.
+def pieces(start: date, end: date) -> dict[str, tuple[date, date]]:
+    """Кой месец носи разхода и за кои дни от периода.
 
     Отчетните периоди не са календарни: ток 04.11-03.12, вода 16.10-15.11, парно 01.11-30.11.
     „10 дни преди края“ дава ноември и за трите, т.е. точно една фактура на месец за всеки
     доставчик, а сумата в графиката съвпада със сумата по фактурата.
     Дълъг период (например два месеца вода) се разделя по дни.
     """
-    if (end - start).days + 1 > MAX_SINGLE_MONTH_DAYS:
-        return day_split(start, end)
-    return {of(max(start, end - timedelta(days=10))): 1.0}
+    if days(start, end) <= MAX_SINGLE_MONTH_DAYS:
+        return {of(max(start, end - timedelta(days=10))): (start, end)}
+    out = {}
+    for month in span(of(start), of(end)):
+        lo, hi = bounds(month)
+        out[month] = (max(start, lo), min(end, hi))
+    return out
+
+
+def spread(start: date, end: date) -> dict[str, float]:
+    """Каква част от фактурата носи всеки месец, виж pieces()."""
+    return {month: days(*piece) / days(start, end) for month, piece in pieces(start, end).items()}

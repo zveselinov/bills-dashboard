@@ -6,6 +6,9 @@
   fixed    постоянен разход или данък, който е в сила за месеца
   excel    старите Excel файлове, само където няма нищо от горните
   assumed  постоянен разход преди началната му дата (ако е отбелязан така), или данък за невъведена година
+
+Сумата е за потреблението през месеца, а не за датата на фактурата. Прогнозните фактури се изравняват по следващия
+реален отчет: парното от годишната изравнителна, водата от фактурата с реалните показания, виж water.settled().
 """
 from __future__ import annotations
 
@@ -16,12 +19,14 @@ from datetime import date
 
 import pandas as pd
 
+from . import contracts, prices, water
 from . import months as mm
 from .config import COMMON, METERED, PROVIDERS, SERVICES
 from .pdf import ANNUAL
 from .store import to_eur
 
-COLUMNS = ["month", "property", "service", "amount", "qty", "price", "source", "doc_id"]
+# part: дневна или нощна при тока, иначе празно; количеството и цената са за нея
+COLUMNS = ["month", "property", "service", "part", "amount", "qty", "price", "source", "doc_id"]
 ACTIVE_MONTHS = 3   # услуга без фактура по-дълго от това се смята за спряна, а не за закъсняла
 NEGLIGIBLE = 0.1    # липсваща сметка под 10% от месеца не го прави непълен
 TYPICAL_MONTHS = 6  # от колко последни месеца се смята обичайната сума на една сметка
@@ -109,7 +114,7 @@ class Ledger:
 
 def build(docs: list[dict], recurring: list[dict] = (), overrides: dict | None = None,
           taxes: list[dict] = (), expenses: list[dict] = (), excel: pd.DataFrame | None = None,
-          today: date | None = None) -> Ledger:
+          today: date | None = None, agreements: list[dict] = ()) -> Ledger:
     today = today or date.today()
     rows, covered = _metered(docs)
     excel_rows = [] if excel is None or excel.empty else excel.to_dict("records")
@@ -128,8 +133,8 @@ def build(docs: list[dict], recurring: list[dict] = (), overrides: dict | None =
     for r in recurring:
         starts.setdefault(r["property"], r["valid_from"])
 
-    rows += _recurring(recurring, overrides or {}, horizon, starts)
-    rows += _taxes(taxes, horizon)
+    rows += _recurring(recurring, overrides or {}, horizon, starts, contracts.beginnings(agreements))
+    rows += _taxes(taxes, horizon, starts)
     # Ръчно въведена сметка за ток, вода или парно запушва липсващата фактура, докато самата фактура не дойде
     replaced = [e for e in expenses if e["month"] in covered.get((e["property"], e["service"]), ())]
     counted = [e for e in expenses if e not in replaced]
@@ -142,6 +147,7 @@ def build(docs: list[dict], recurring: list[dict] = (), overrides: dict | None =
 
     df = pd.DataFrame(rows, columns=COLUMNS)
     df["amount"] = df["amount"].astype(float)
+    df["part"] = df["part"].astype(object).where(df["part"].notna(), "")
     df["qty"], df["price"] = pd.to_numeric(df["qty"]), pd.to_numeric(df["price"])
     df = df[df["month"].between(first, last)]
     monthly = df[df["service"].isin(METERED)].groupby(["property", "service", "month"])["amount"].sum()
@@ -163,6 +169,9 @@ def _metered(docs: list[dict]) -> tuple[list[dict], dict[Pair, set[str]]]:
     reversed_by_annual = {c["number"]: c["amount"] for d in docs if d["doc_type"] == ANNUAL
                           for c in d["details"]["credited"]}
     by_number = {d["number"]: d for d in docs if d["provider"] == "toplofikacia"}
+    settled = {}
+    for prop in {d["property"] for d in docs if d["property"]}:
+        settled |= water.settled(d for d in docs if (d["provider"], d["property"]) == ("sofiyska_voda", prop))
 
     for d in docs:
         if not d["property"]:
@@ -171,18 +180,21 @@ def _metered(docs: list[dict]) -> tuple[list[dict], dict[Pair, set[str]]]:
 
         if d["doc_type"] == ANNUAL:
             for part in annual_by_month(d, by_number):
-                rows.append(_pdf_row(d, pair, part.month, part.amount, part.mwh,
-                                     part.amount / part.mwh if part.mwh else None))
+                amount = to_eur(part.amount, d["currency"])
+                rows.append(_pdf_row(d["id"], pair, part.month,
+                                     prices.Part("", part.mwh, amount, amount / part.mwh if part.mwh else None)))
             covered[pair] |= set(mm.span(mm.of(d["period_start"]), mm.of(d["period_end"])))
             continue
 
-        reversed_amount = reversed_by_annual.get(d["number"])
-        amount = d["total"] - (reversed_amount or 0.0)
-        qty = 0.0 if reversed_amount is not None else (d["consumption"] or 0.0)
-        price = unit_price(d) if qty else None
+        parts = prices.parts(d)
+        if (reversed_amount := reversed_by_annual.get(d["number"])) is not None:
+            parts = [prices.Part("", 0.0, to_eur(d["total"] - reversed_amount, d["currency"]), None)]
         shares = mm.spread(d["period_start"], d["period_end"])
         for month, share in shares.items():
-            rows.append(_pdf_row(d, pair, month, amount * share, qty * share, price))
+            rows += [_pdf_row(d["id"], pair, month, part, share) for part in parts]
+            if fair := settled.get(d["id"]):  # разликата до изравнената сума идва от документа с реалния отчет
+                change = prices.Part("", fair.m3 - parts[0].qty, fair.amount - parts[0].amount, prices.of(d).get(""))
+                rows.append(_pdf_row(fair.closing["id"], pair, month, change, share))
         if len(shares) == 1:
             covered[pair] |= set(shares)
         for ordinal in range(d["period_start"].toordinal(), d["period_end"].toordinal() + 1):
@@ -194,16 +206,9 @@ def _metered(docs: list[dict]) -> tuple[list[dict], dict[Pair, set[str]]]:
     return rows, dict(covered)
 
 
-def _pdf_row(doc: dict, pair: Pair, month: str, amount: float, qty: float, price: float | None) -> dict:
-    return {"month": month, "property": pair[0], "service": pair[1], "amount": to_eur(amount, doc["currency"]),
-            "qty": qty, "price": to_eur(price, doc["currency"]) if price else None, "source": "pdf", "doc_id": doc["id"]}
-
-
-def unit_price(doc: dict) -> float | None:
-    """Цена на още една единица с ДДС. При парното таксата за дялово разпределение не влиза в нея."""
-    if price := doc["details"].get("price_mwh"):
-        return price * (1 + doc["vat"] / doc["net"]) if doc["net"] else price
-    return doc["total"] / doc["consumption"] if doc["consumption"] else None
+def _pdf_row(doc_id: int, pair: Pair, month: str, part: prices.Part, share: float = 1.0) -> dict:
+    return {"month": month, "property": pair[0], "service": pair[1], "part": part.name, "amount": part.amount * share,
+            "qty": part.qty * share, "price": part.price, "source": "pdf", "doc_id": doc_id}
 
 
 @dataclass
@@ -225,14 +230,14 @@ def annual_by_month(doc: dict, by_number: dict[str, dict]) -> list[AnnualPart]:
     for line in doc["details"]["lines"]:
         chunk = [c for c in doc["details"]["credited"] if line["from"][:7] <= c["month"] <= line["to"][:7]]
         forecasts = [by_number.get(c["number"], {}).get("details", {}) for c in chunk]
-        water = [f.get("hot_water_mwh") for f in forecasts]
+        hot = [f.get("hot_water_mwh") for f in forecasts]
         heating = [f.get("heating_mwh") for f in forecasts]
-        known = (None not in water and None not in heating
-                 and (sum(water) > 0 or not line["hot_water_mwh"]) and (sum(heating) > 0 or not line["heating_mwh"]))
+        known = (None not in hot and None not in heating
+                 and (sum(hot) > 0 or not line["hot_water_mwh"]) and (sum(heating) > 0 or not line["heating_mwh"]))
         weight = sum(c["amount"] for c in chunk)
         for i, c in enumerate(chunk):
             if known:
-                w = line["hot_water_mwh"] * water[i] / (sum(water) or 1)
+                w = line["hot_water_mwh"] * hot[i] / (sum(hot) or 1)
                 mwh = w + line["heating_mwh"] * heating[i] / (sum(heating) or 1)
                 amount = line["gross"] * mwh / line["mwh"] if line["mwh"] else line["gross"] / len(chunk)
             else:
@@ -260,7 +265,8 @@ def group_recurring(recurring: list[dict]) -> dict[Pair, list[dict]]:
     return dict(groups)
 
 
-def _recurring(recurring: list[dict], overrides: dict, horizon: list[str], starts: dict[str, str]) -> list[dict]:
+def _recurring(recurring: list[dict], overrides: dict, horizon: list[str], starts: dict[str, str],
+               beginnings: dict[Pair, str]) -> list[dict]:
     rows = []
     groups = group_recurring(recurring)
     for service, prop, _ in overrides:  # платено, без да има въведена цена
@@ -268,7 +274,7 @@ def _recurring(recurring: list[dict], overrides: dict, horizon: list[str], start
     for (prop, service), tariffs in groups.items():
         since = first = min((t["valid_from"] for t in tariffs), default=None)
         if tariffs and next(t for t in tariffs if t["valid_from"] == first).get("backfill", True):
-            since = min(first, starts[prop])
+            since = min(first, max(starts[prop], beginnings.get((prop, service), "")))
         for month in horizon:
             if (service, prop, month) in overrides:
                 amount, source = overrides[(service, prop, month)], "manual"
@@ -291,12 +297,19 @@ def tax_amount(item: dict, year: int) -> tuple[float | None, bool]:
     return (item["amounts"][max(earlier)], True) if earlier else (None, False)
 
 
-def _taxes(items: list[dict], horizon: list[str]) -> list[dict]:
-    """Годишната сума на 12: данъкът е за цялата година, дори сметките за апартамента да започват по-късно."""
+def _taxes(items: list[dict], horizon: list[str], starts: dict[str, str]) -> list[dict]:
+    """Годишната сума на 12: данъкът е за цялата година, дори сметките за апартамента да започват по-късно.
+
+    За години преди първата въведена се приема нейната сума, както при другите постоянни разходи. Иначе старите
+    месеци изглеждат по-евтини. Апартамент, който още го е нямало, няма и данък.
+    """
     rows = []
     for month in horizon:
         for item in items:
-            amount, assumed = tax_amount(item, int(month[:4]))
+            year = int(month[:4])
+            amount, assumed = tax_amount(item, year)
+            if amount is None and item["amounts"] and starts.get(item["property"], month) <= f"{year}-12":
+                amount, assumed = item["amounts"][min(item["amounts"])], True
             if amount:
                 rows.append({"month": month, "property": item["property"], "service": "tax", "amount": amount / 12,
                              "source": "assumed" if assumed else "fixed"})

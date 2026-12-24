@@ -7,7 +7,7 @@ from html import escape
 import pandas as pd
 import streamlit as st
 
-from bills import export, gaps, ingest, library, panels, theme, ui
+from bills import export, gaps, ingest, library, panels, theme, ui, water
 from bills import months as mm
 from bills.config import COMMON, DOC_TYPES, INVOICES_DIR, METERED, PROVIDERS, SERVICES, TRASH
 from bills.pdf import ANNUAL
@@ -207,6 +207,12 @@ def details(d: dict) -> None:
         if annual:
             st.info(f"Прогнозна фактура, сторнирана от изравнителна № {annual['number']}. В сметката влиза реалната "
                     "сума от изравнителната плюс таксата за дялово разпределение.", icon=":material/sync_alt:")
+        same = [x for x in docs if (x["provider"], x["property"]) == (d["provider"], d["property"])]
+        if d["provider"] == "sofiyska_voda" and (fair := water.settled(same).get(d["id"])):
+            what = ("Реален отчет, който изравнява прогнозните фактури преди него." if fair.closing["id"] == d["id"]
+                    else f"Прогнозна фактура, изравнена по реалния отчет в № {fair.closing['number']}.")
+            st.info(f"{what} В сметката за {month_text(d)} влизат {eur(fair.amount)} за {num(fair.m3, 1)} m³.",
+                    icon=":material/sync_alt:")
         actions = st.container(horizontal=True)
         if path:
             actions.download_button("Изтегли PDF", path.read_bytes(), file_name=f"{provider} {d['number']}.pdf",

@@ -15,7 +15,9 @@ SOURCES = {"pdf": "фактура", "manual": "ръчно", "fixed": "посто
 
 
 def ledger_frame(book: Ledger, names: dict[str, str]) -> pd.DataFrame:
-    df = book.rows
+    """Един ред за всяка сметка в месеца: в книгата токът е по тарифи, а водата и с изравняването."""
+    df = book.rows.groupby(["month", "property", "service", "source"], sort=False, as_index=False).agg(
+        amount=("amount", "sum"), qty=("qty", lambda q: q.sum(min_count=1)))
     return pd.DataFrame({
         "Месец": df["month"], "Апартамент": df["property"].map(names), "Услуга": df["service"].map(SERVICES),
         "Сума, €": df["amount"].round(2), "Количество": df["qty"].round(3), "Източник": df["source"].map(SOURCES),
@@ -32,12 +34,13 @@ def documents_frame(docs: list[dict], names: dict[str, str]) -> pd.DataFrame:
 
 
 def phone_frame(store: Store) -> pd.DataFrame:
-    """Всичко въведено за телефона, и за месеците, които още не са в таблото."""
+    """Всичко въведено за телефона, без нулите за годините преди него."""
     agreements = store.contracts()
+    first = phone.beginning(agreements, "")
     return pd.DataFrame([{
         "Месец": month, "Платено, €": amount, "По договор, €": phone.usual(store.recurring(), month),
         "Оператор": contracts.operator_in(agreements, *phone.PHONE, month),
-    } for month, amount in phone.entered(store.overrides()).items()],
+    } for month, amount in phone.entered(store.overrides()).items() if amount or month >= first],
         columns=["Месец", "Платено, €", "По договор, €", "Оператор"])
 
 

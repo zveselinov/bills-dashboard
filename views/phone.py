@@ -15,9 +15,9 @@ store, today = ui.store(), date.today()
 this_month = mm.of(today)
 recurring, overrides = store.recurring(), store.overrides()
 excel = ui.excel()[0] if ui.excel_enabled() else None
-paid = phone.payments(recurring, overrides, excel, ui.get_ledger().months[0], today)
-by_hand = phone.entered(overrides)
 agreements = contracts.history(store.contracts(), *phone.PHONE)
+paid = phone.payments(recurring, overrides, excel, phone.beginning(agreements, ui.get_ledger().months[0]), today)
+by_hand = {m: p.amount for m, p in paid.items() if p.source == "manual"}
 contract = contracts.current(agreements, *phone.PHONE, today)
 after = contracts.following(agreements, contract) if contract else None
 urgent = contract is not None and contracts.is_urgent(agreements, contract, today)
@@ -35,7 +35,7 @@ def lead() -> str:
     text = f"Средно {eur(sum(p.amount for p in this_year.values()) / len(this_year))} на месец."
     if (extra := sum(p.extra for p in this_year.values())) >= 0.01:
         text += f" Над договора: {eur(extra)}."
-    if len(last_year) == 12 and not any(p.source == "assumed" for p in last_year):
+    if len(last_year) == 12:
         text += f" През {today.year - 1}: {eur(sum(p.amount for p in last_year))}."
     return text
 
@@ -62,14 +62,16 @@ with right.card("Договор"):
             forms.edit_contract(*phone.PHONE)
     else:
         ends = contract["expires"]
-        term = f"за {contracts.whole_months(contract['signed'], ends)} месеца" if contract["signed"] and ends else ""
+        term = f"за {contracts.term(contract['signed'], ends)} месеца" if contract["signed"] and ends else ""
         ui.html(ui.stats([
-            ("Оператор", contract["operator"], contract["note"] or term),
+            ("Оператор", contract["operator"], term),
             ("Изтича", ui.day(ends), contracts.left(ends, today)) if ends else ("Изтича", "без срок", "дата: с „Поправи“"),
             ("По договор", eur(usual) if usual is not None else "няма цена", "на месец"),
         ]))
         if contract["signed"] and ends:
             ui.html(term_bar(contract))
+        if contract["note"]:
+            ui.html(f"<p class='b-muted' style='margin:0'>{escape(contract['note'])}</p>")
         if after:
             st.write(f"След него: **{after['operator']}** от {ui.day(after['signed'])}"
                      + (f" до {ui.day(after['expires'])}." if after["expires"] else "."))
@@ -157,8 +159,8 @@ with st.card("Колко платих", caption="Въведеното остав
 
 # ---------- как се е движило ----------
 
-known = [m for m, p in paid.items() if p.source in ("manual", "excel")]
-if known:  # преди първия истински месец сумите са само предположение
+known = [m for m, p in paid.items() if p.source != "assumed"]
+if known:  # преди договора и първата въведена сума е само предположение
     shown = {m: p for m, p in paid.items() if m >= min(min(known), mm.add(this_month, -11))}
     starts = {mm.of(c["signed"]): c["operator"] for c in agreements if c["signed"]}
     table = pd.DataFrame({"Платено, €": {m: p.amount for m, p in shown.items()},

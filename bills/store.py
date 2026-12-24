@@ -144,6 +144,7 @@ class Store:
             db.executescript(SCHEMA)
             if "backfill" not in {r["name"] for r in db.execute("PRAGMA table_info(recurring)")}:  # база от v2
                 db.execute("ALTER TABLE recurring ADD COLUMN backfill INTEGER NOT NULL DEFAULT 1")
+            self._prices_follow_contracts(db)
             if not db.execute("SELECT 1 FROM properties").fetchone():
                 db.executemany("INSERT INTO properties VALUES (?, ?, ?)",
                                [(k, n, i) for i, (k, n) in enumerate(DEFAULT_PROPERTIES)])
@@ -291,6 +292,19 @@ class Store:
                 r[f] = date.fromisoformat(r[f]) if r[f] else None
         return rows
 
+    @staticmethod
+    def _prices_follow_contracts(db: sqlite3.Connection) -> None:
+        """Цена, отбелязана като „плащах толкова и преди това“, важи от подписването на договора, по който е.
+
+        Иначе месеците между подписването и въвеждането ѝ минават за предположение и платеното над договора не се вижда.
+        """
+        for r in db.execute(
+                "SELECT r.id, MAX(c.signed) AS signed FROM recurring r JOIN contracts c USING (service, property) "
+                "WHERE r.backfill = 1 AND substr(c.signed, 1, 7) <= r.valid_from AND NOT EXISTS (SELECT 1 FROM recurring e "
+                "WHERE e.service = r.service AND e.property = r.property AND e.valid_from < r.valid_from) "
+                "GROUP BY r.id HAVING substr(MAX(c.signed), 1, 7) < r.valid_from").fetchall():
+            db.execute("UPDATE recurring SET valid_from = ? WHERE id = ?", (r["signed"][:7], r["id"]))
+
     def save_contract(self, service: str, prop: str, operator: str, signed: date | None = None,
                       expires: date | None = None, note: str = "", contract_id: int | None = None) -> None:
         """Без contract_id добавя нов договор, иначе поправя съществуващия."""
@@ -303,6 +317,7 @@ class Store:
             else:
                 db.execute("UPDATE contracts SET service = ?, property = ?, operator = ?, signed = ?, expires = ?, "
                            "note = ? WHERE id = ?", (*values, contract_id))
+            self._prices_follow_contracts(db)
 
     def delete_contract(self, contract_id: int) -> None:
         with self._db() as db:

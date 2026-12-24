@@ -6,6 +6,7 @@ from datetime import date
 
 import pandas as pd
 
+from . import contracts
 from . import months as mm
 from .config import COMMON
 from .ledger import monthly_amount, tariff_for
@@ -45,14 +46,24 @@ def usual(recurring: list[dict], month: str) -> float | None:
     return round(monthly_amount(tariff_for(tariffs, month)[0]), 2) if tariffs else None
 
 
+def beginning(agreements: list[dict], first: str) -> str:
+    """Докъде назад се връща цената: до годината на първия договор, но не преди първия месец на таблото."""
+    return max(first, contracts.beginnings(agreements).get((PROPERTY, SERVICE), ""))
+
+
 def payments(recurring: list[dict], overrides: Overrides, excel: pd.DataFrame | None, first: str,
              today: date) -> dict[str, Payment]:
     """месец -> платено, от първия известен месец до днес. Важат същите правила като в таблото.
 
-    first: първият месец на таблото. Дотам се връща цена, отбелязана като „плащах толкова и преди това“.
+    first: виж beginning(). Дотам се връща цена, отбелязана като „плащах толкова и преди това“.
+    Нули в самото начало значат, че телефонът още го е нямало, затова такива месеци не се показват.
     """
     tariffs = sorted((r for r in recurring if (r["service"], r["property"]) == PHONE), key=lambda r: r["valid_from"])
     by_hand, old = entered(overrides), from_excel(excel)
+    while by_hand.get(first) == 0:
+        first = mm.add(first, 1)
+    before = {m for m, amount in by_hand.items() if not amount and m < first}
+    by_hand = {m: amount for m, amount in by_hand.items() if m not in before}
     starts = [*by_hand, *old, *(t["valid_from"] for t in tariffs[:1])]
     if tariffs and tariffs[0].get("backfill", True):
         starts.append(first)
@@ -60,6 +71,8 @@ def payments(recurring: list[dict], overrides: Overrides, excel: pd.DataFrame | 
         return {}
     out = {}
     for month in mm.span(min(starts), max([mm.of(today), *by_hand])):
+        if month in before:
+            continue
         tariff, early = tariff_for(tariffs, month) if tariffs else (None, True)
         price = None if early else monthly_amount(tariff)
         if month in by_hand:

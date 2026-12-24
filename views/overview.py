@@ -68,6 +68,12 @@ elif since > months[0]:
     basis = f"{mm.label(complete[0])} – {mm.label(complete[-1])}"
 else:
     basis = "от 1 пълен месец" if len(complete) == 1 else f"от {len(complete)} пълни месеца"
+# Апартамент, който се е появил по средата: средното за целия период е по-ниско от месец с него
+joined = max((start for p, start in book.starts.items() if p != COMMON and prop is None), default="")
+new = [names[p] for p, start in book.starts.items() if p != COMMON and start == joined]
+if prop is None and months[0] < joined <= months[-1] and (since_joined := [m for m in counted if m >= joined]):
+    together = rows[rows["month"].isin(since_joined)]["amount"].sum() / len(since_joined)
+    basis += f", с {' и '.join(new)}: {eur(together, 0)}"
 due = [d for d in insights.upcoming(docs, today, prop) if d["service"] in set(book.rows["service"])]
 tiles = []
 if prop is None:
@@ -80,9 +86,11 @@ tiles += [
 ahead = insights.next_year(book, store.recurring(), store.taxes(), prop)
 last_12 = months == mm.span(mm.add(book.months[-1], -11), book.months[-1])
 if ahead and last_12 and abs(ahead / rows["amount"].sum() - 1) > 0.02:
-    tiles.append(("За година напред", eur(ahead, 0), "със същото потребление"))
+    whole = f", с {' и '.join(new)} за цялата година" if prop is None and months[0] < joined else ""
+    tiles.append(("За година напред", eur(ahead, 0), f"по сегашните цени{whole}"))
 ui.html(ui.stats(tiles))
 panels.contract_warnings(today)
+panels.spike_warnings(docs, book.months, prop)
 ui.notices(book, months, prop)
 
 # ---------- графиката ----------
@@ -104,7 +112,8 @@ data.index = pd.Index([mm.label(m) for m in months], name="Месец")
 ui.chart_card(
     "Разход по месеци",
     charts.monthly_stack(t, rows, months, ghosts=ghosts, faded=faded, marks=marks, average=average),
-    data, "monthly", caption="По месец на потребление. Кликни месец, за да видиш фактурите зад него.",
+    data, "monthly", caption="По месец на потребление, прогнозните фактури са изравнени по реалните отчети. "
+                             "Кликни месец, за да видиш какво е зад него.",
     alt=f"Натрупани колони: разход по месеци от {mm.label(months[0])} до {mm.label(months[-1])}",
     on_month=lambda m: panels.month_details(m, prop), months=months)
 
@@ -152,9 +161,13 @@ by_year = insights.by_year(book, prop)
 if len(by_year) > 1:
     compare = pd.DataFrame({y: {n: by_year[y].get(f"{i:02d}") for i, n in enumerate(mm.MONTHS_FULL, 1)}
                             for y in sorted(by_year)})
-    compare.loc["Общо"] = compare.sum()
+    if len(same := compare.dropna()):  # едната година е с повече месеци, затова се събират само общите
+        compare.loc["Общо" if len(same) == 12 else f"Общо, {len(same)} мес."] = same.sum()
     compare.index.name = "Месец"
-    ui.chart_card("Година срещу година", charts.years(t, by_year), compare, "years",
+    newest = max(by_year)  # нов апартамент през последната година: линията скача от него, а не от цените
+    joins = {start: f"+ {names[p]}" for p, start in book.starts.items()
+             if prop is None and p != COMMON and f"{newest}-01" < start <= f"{newest}-12"}
+    ui.chart_card("Година срещу година", charts.years(t, by_year, marks=joins), compare, "years",
                   caption="Само месеци, за които ги има всички сметки. За една услуга избери я от филтъра горе.",
                   alt="Разход по месеци от януари до декември, по една линия за всяка година")
 
@@ -166,8 +179,11 @@ if changes:
             cause = "по-голямо потребление" if top.from_usage > 0 else "по-малко потребление"
             if abs(top.from_price) > abs(top.from_usage):
                 cause = "по-висока цена" if top.from_price > 0 else "по-ниска цена"
-            st.write(f"Най-много се промени {ui.service_name(top.service)}{where(top.property)}: "
-                     f"**{signed(top.diff)}**, главно заради {cause}.")
+            text = (f"Най-много се промени {ui.service_name(top.service)}{where(top.property)}: "
+                    f"**{signed(top.diff)}**, главно заради {cause}.")
+            if top.service == "heating" and (split := insights.heating_split(docs, top)):
+                text += f" От тях {signed(split[0])} са за топла вода и {signed(split[1])} за отопление."
+            st.write(text)
         body = []
         for c in changes:
             span = mm.label(c.months[0]) if len(c.months) == 1 else f"{mm.label(c.months[0])} – {mm.label(c.months[-1])}"

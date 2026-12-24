@@ -9,6 +9,7 @@ from itertools import pairwise
 from statistics import mean, median
 
 from . import months as mm
+from . import prices, water
 from .config import METERED, PROVIDERS, UNITS
 from .ledger import ACTIVE_MONTHS, Ledger, Pair
 from .pdf import INVOICE
@@ -84,16 +85,6 @@ def _hole(before: dict, after: dict) -> Hole:
     return before["period_end"] + timedelta(days=1), after["period_start"] - timedelta(days=1)
 
 
-def _days(period: Hole) -> int:
-    return (period[1] - period[0]).days + 1
-
-
-def _to_eur(doc: dict) -> float:
-    """Нетна сума от фактурата -> евро с ДДС."""
-    vat = round(doc["vat"] / doc["net"], 2) if doc["net"] else 0.2
-    return (1 + vat) * (doc["total_eur"] / doc["total"] if doc["total"] else 1)
-
-
 def _electricity(before: dict, after: dict, *_) -> tuple[float, float] | None:
     """Новото показание преди дупката е начало, старото след нея е край."""
     left, right = before["details"].get("readings") or {}, after["details"].get("readings") or {}
@@ -103,19 +94,14 @@ def _electricity(before: dict, after: dict, *_) -> tuple[float, float] | None:
     if day < 0 or night < 0:  # сменен електромер
         return None
 
-    def price(doc: dict, tariff: str) -> float | None:
-        rates = [t["rate"] for t in doc["details"]["tariffs"] if t["tariff"].startswith(tariff)]
-        return mean(rates) * _to_eur(doc) if rates else None
+    def price(part: str) -> float | None:
+        known = [p for d in (before, after) if (p := prices.of(d).get(part))]
+        return mean(known) if known else None
 
-    def network(doc: dict) -> float:
-        return (doc["details"]["network_net"] or 0.0) / doc["consumption"] * _to_eur(doc) if doc["consumption"] else 0.0
-
-    day_price = [p for d in (before, after) if (p := price(d, "Днев"))]
-    night_price = [p for d in (before, after) if (p := price(d, "Нощ"))]
-    if not day_price or not night_price:
+    by_day, by_night = price(prices.DAY), price(prices.NIGHT)
+    if by_day is None or by_night is None:
         return None
-    grid = mean([network(before), network(after)])
-    return day + night, day * mean(day_price) + night * mean(night_price) + (day + night) * grid
+    return day + night, day * by_day + night * by_night
 
 
 def _water(before: dict, after: dict, mine: list[dict], holes: list[tuple[dict, dict]]) -> tuple[float, float] | None:
@@ -124,33 +110,25 @@ def _water(before: dict, after: dict, mine: list[dict], holes: list[tuple[dict, 
     Затова работи и когато съседните фактури са по изчислен отчет: следващата изравнителна знае истината.
     """
     period = _hole(before, after)
-    readings: dict[str, dict[date, float]] = defaultdict(dict)
-    for d in mine:
-        for m in d["details"]["meters"]:
-            for side in ("from", "to"):
-                if m[f"{side}_kind"] == "real":
-                    readings[m["meter"]][date.fromisoformat(m[side])] = m[f"{side}_value"]
+    readings = water.real_readings(mine)
     if not readings:
         return None
     common = set.intersection(*(set(v) for v in readings.values()))
-    start = max((d for d in common if d <= period[0]), default=None)
+    start = max((d for d in common if d < period[0]), default=None)
     end = min((d for d in common if d >= period[1]), default=None)
     if start is None or end is None:
         return None
 
     used = sum(v[end] - v[start] for v in readings.values())
-    # отчетът в деня на смяната се пише и като край на едната, и като начало на другата фактура
-    slack = timedelta(days=1)
-    inside = [d for d in mine if d["period_start"] >= start and d["period_end"] <= end + slack]
-    billed = sum(d["consumption"] - d["details"]["share_m3"] for d in inside)
-    empty = [_hole(a, b) for a, b in holes]
-    empty = [h for h in empty if h[0] >= start and h[1] <= end + slack]
-    m3 = (used - billed) * _days(period) / sum(_days(h) for h in empty) if empty else -1.0
-    prices = [sum(d["details"]["prices"].values()) * _to_eur(d) for d in (before, after) if d["details"]["prices"]]
-    if m3 < 0 or not prices:
+    billed = sum(d["consumption"] - d["details"]["share_m3"]
+                 for d in mine if d["period_start"] > start and d["period_end"] <= end)
+    empty = [h for h in (_hole(a, b) for a, b in holes) if h[0] > start and h[1] <= end]
+    m3 = (used - billed) * mm.days(*period) / sum(mm.days(*h) for h in empty) if empty else -1.0
+    rates = [prices.gross(d, sum(d["details"]["prices"].values())) for d in (before, after) if d["details"]["prices"]]
+    if m3 < 0 or not rates:
         return None
     m3 = round(m3, 2)
-    return m3, m3 * mean(prices)
+    return m3, m3 * mean(rates)
 
 
 # ---------- обичайната сума, когато няма показания ----------

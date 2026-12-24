@@ -18,4 +18,6 @@ page = st.navigation(
 )
 st.html(theme.css(theme.tokens()))
 ui.housekeeping()
+if st.session_state.get("page") != page.url_path:  # идва от друга страница: филтрите пренасят избора, виж ui._carry()
+    st.session_state.update(page=page.url_path, visit=st.session_state.get("visit", 0) + 1)
 page.run()
