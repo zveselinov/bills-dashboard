@@ -29,6 +29,30 @@ def following(contracts: list[dict], contract: dict) -> dict | None:
     return next(iter(mine[mine.index(contract) + 1:]), None)
 
 
+def runs_until(contracts: list[dict], service: str, prop: str) -> date | None:
+    """Краят на последния договор, и ако той още не е започнал. None: безсрочен е или няма въведен."""
+    mine = history(contracts, service, prop)
+    return mine[-1]["expires"] if mine else None
+
+
+def first_bill(signed: date) -> str:
+    """Месецът на първата сметка по договора. Правилото е като за всяка фактура, виж months.pieces().
+
+    Договор от 16.04 започва със сметката 16.04 – 15.05, тоест май. Април е последният месец на предишния.
+    """
+    return mm.of(mm.later(signed, 1) - timedelta(days=11))
+
+
+def last_bill(expires: date) -> str:
+    """Месецът на последната сметка. С first_bill() договор за 24 месеца има точно 24 сметки."""
+    return mm.of(expires - timedelta(days=10))
+
+
+def end_after(signed: date, months: int) -> date:
+    """Последният ден на договор за толкова месеца: 16.04.2025 + 24 = 15.04.2027."""
+    return mm.later(signed, months) - timedelta(days=1)
+
+
 def beginnings(contracts: list[dict]) -> dict[tuple[str, str], str]:
     """(апартамент, услуга) -> януари на годината, в която е подписан първият договор.
 
@@ -43,9 +67,8 @@ def beginnings(contracts: list[dict]) -> dict[tuple[str, str], str]:
 
 
 def operator_in(contracts: list[dict], service: str, prop: str, month: str) -> str:
-    """С кого е бил договорът през месеца. Без дата на подписване за минали месеци не се знае."""
-    last_day = mm.bounds(month)[1]
-    signed = [c for c in history(contracts, service, prop) if c["signed"] and c["signed"] <= last_day]
+    """По чий договор е сметката за месеца. Без дата на подписване за минали месеци не се знае."""
+    signed = [c for c in history(contracts, service, prop) if c["signed"] and first_bill(c["signed"]) <= month]
     return signed[-1]["operator"] if signed else ""
 
 
@@ -63,7 +86,9 @@ def is_urgent(contracts: list[dict], contract: dict, today: date) -> bool:
 
 
 def whole_months(start: date, end: date) -> int:
-    return (end.year - start.year) * 12 + end.month - start.month - (end.day < start.day)
+    """29.02 + 12 месеца е 28.02: и там месецът е цял."""
+    months = (end.year - start.year) * 12 + end.month - start.month
+    return months - (mm.later(start, months) > end)
 
 
 def term(signed: date, expires: date) -> int:

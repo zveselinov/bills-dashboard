@@ -9,7 +9,7 @@ import plotly.graph_objects as go
 
 from . import months as mm
 from .config import SERVICES
-from .phone import Payment
+from .payments import Payment
 from .theme import Tokens
 from .ui import NBSP, eur, is_phone, num
 

@@ -57,7 +57,6 @@ def cost_line(key: str, name: str, since: str, monthly: str, per_year: str, styl
 
 
 EDIT = 28 if ui.is_phone() else 36  # ширина на бутона; редовете без бутон пазят същото място
-PAGES = {"phone": "views/phone.py", "internet": "views/internet.py", "tax": "views/taxes.py"}
 card = st.card("На месец и на година", caption="По цените, които важат сега. Телефонът, интернетът и данъците се "
                "поправят в своите табове.")
 if card.header_extras.button("Добави", icon=":material/add:"):
@@ -82,9 +81,10 @@ with card, st.container(gap=None):
             if c.contract and c.contract["expires"]:
                 since += f"<br>договор до {ui.day(c.contract['expires'])}"
             row = cost_line(f"{p}_{c.service}", escape(c.name), since, num(c.monthly), num(c.yearly), "b-indent")
-            if page := PAGES.get(c.service):
+            if c.service in panels.PAGE_OF:
+                title, page = panels.PAGE_OF[c.service]
                 if row.button("", key=f"open_{p}_{c.service}", icon=":material/arrow_forward:", type="tertiary", width=EDIT,
-                              help=f"Към „{panels.PAGE_OF[c.service]}“"):
+                              help=f"Към „{title}“"):
                     st.switch_page(page)
             elif row.button("", key=f"edit_{p}_{c.service}", icon=":material/edit:", type="tertiary", width=EDIT,
                             help=f"Смени цената: {ui.pair_name(p, c.service, names)}"):
@@ -93,8 +93,13 @@ with card, st.container(gap=None):
         cost_line("total", "Общо", "", num(sum(c.monthly for c in costs)), num(sum(c.yearly for c in costs)),
                   "b-strong").html("&nbsp;", width=EDIT)
 
+# ---------- таксите по месеци ----------
 
-forms.months_with_other_amount(forms.LISTED, "fixed")
+if listed := [(service, p) for service in forms.LISTED for p in names
+              if any((c.service, c.property) == (service, p) for c in costs)]:
+    title = "Входна такса по месеци" if {service for service, _ in listed} == {"entrance"} else "Таксите по месеци"
+    with st.card(title, caption="Сивата сума е редовната. Пиши в месеца само ако си платил друга."):
+        forms.paid_by_month("fixed", listed)
 
 # ---------- еднократни ----------
 

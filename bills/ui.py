@@ -12,7 +12,7 @@ from pathlib import Path
 import pandas as pd
 import streamlit as st
 
-from . import contracts, gaps, ingest, insights, ledger, legacy_excel, library
+from . import contracts, gaps, ingest, insights, ledger, legacy_excel, library, payments
 from . import months as mm
 from .config import (
     BACKUP,
@@ -156,6 +156,14 @@ def get_ledger() -> ledger.Ledger:
     return _ledger(store().revision(), _excel_key(), date.today())
 
 
+def payments_of(service: str, prop: str, overrides: payments.Overrides | None = None) -> dict[str, payments.Payment]:
+    """месец -> платено или очаквано до края на договора. overrides: вместо записаните ръчни суми, виж payments.history()."""
+    s = store()
+    return payments.history(
+        service, prop, s.recurring(), s.overrides() if overrides is None else overrides,
+        excel()[0] if excel_enabled() else None, s.contracts(), get_ledger().starts.get(prop, ""), date.today())
+
+
 @st.cache_data(show_spinner=False)
 def _missing(revision: int, excel_key: tuple, today: date) -> dict[ledger.Pair, dict[str, gaps.Gap]]:
     return gaps.find(_ledger(revision, excel_key, today), _documents(revision), today)
@@ -263,10 +271,10 @@ def bars(rows: list[tuple[str, float, str]]) -> str:
     return f'<div class="b-bars">{cells}</div>'
 
 
-def stats(items: list[tuple[str, str, str]], colors: list[str] | None = None) -> str:
-    """(име, стойност, пояснение); colors: цветът, с който всяко от имената е на графиката до него."""
+def stats(items: list[tuple[str, str, str]], colors: list[str] | None = None, even: bool = False) -> str:
+    """(име, стойност, пояснение); colors: цветът, с който всяко от имената е на графиката до него; even: по две на ред."""
     marks = [f'<span class="b-key" style="background:{c}"></span>' for c in colors or ()]
-    return '<div class="b-stats">' + "".join(
+    return f'<div class="b-stats{" even" if even else ""}">' + "".join(
         f"<div>{mark}{escape(label)}<b>{escape(value)}</b><small>{escape(note)}</small></div>"
         for mark, (label, value, note) in zip_longest(marks, items, fillvalue="")) + "</div>"
 

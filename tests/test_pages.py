@@ -11,7 +11,7 @@ import factory as f
 import pytest
 from streamlit.testing.v1 import AppTest
 
-from bills import config, ingest, library, ui
+from bills import config, contracts, forms, ingest, library, ui
 from bills import months as mm
 from bills.store import Store
 
@@ -23,7 +23,7 @@ SEED = {
         {"service": "phone", "amount": 10.0, "per": "month", "valid_from": "2026-01"},
         {"service": "internet", "property": "Люлин", "amount": 60.0, "per": "year", "speed_mbps": 100,
          "valid_from": "2026-01"},
-        {"service": "internet", "property": "Овча купел", "amount": 60.0, "per": "year", "speed_mbps": 25,
+        {"service": "internet", "property": "Овча купел", "amount": 60.0, "per": "year", "speed_mbps": 50,
          "valid_from": "2026-10"}],
     "taxes": [{"label": "Жилище", "property": "Люлин", "amounts": {"2026": 40.0}}],
 }
@@ -334,119 +334,281 @@ def test_disk_that_is_not_mounted_is_reported(with_invoices):
     assert any("Закачен ли е дискът?" in e.value for e in app.error)
 
 
-# ---------- телефон ----------
+# ---------- колко платих: телефон, интернет, такси ----------
 
-def test_phone_month_is_written_from_the_phone_page(with_invoices):
-    app = open_page("views/phone.py")
-    month = mm.of(date.today())
-    app.text_input(key=f"phone_paid_{month}_0").set_value("15,30").run()
-    app.button(key="phone_save").click().run()
-    assert not app.exception and Store().overrides() == {("phone", "common", month): 15.3}
-    app.selectbox(key="phone_month_1").set_value("2025-11").run()
-    app.text_input(key="phone_paid_2025-11_1").set_value("22 лв").run()
-    app.button(key="phone_save").click().run()
-    assert Store().overrides()[("phone", "common", "2025-11")] == 11.25
+THIS_MONTH = mm.of(date.today())
+PHONE = ("phone", "common")
+LYULIN, OVCHA = ("internet", "lyulin"), ("internet", "ovcha_kupel")
 
 
-def test_phone_page_has_no_years_before_the_contract(with_invoices):
-    """Нулите за старите години са въведени от човек, за да ги махне. Вече ги няма и без тях."""
-    Store().set_overrides({("phone", "common", m): 0.0 for m in mm.span("2025-06", "2025-12")})
-    Store().save_contract("phone", "common", "Yettel", date(2026, 4, 16), date(2028, 4, 15))
-    app = open_page("views/phone.py")
-    years = [e.value["Година"].tolist() for e in app.dataframe if "Година" in e.value]
-    assert years == [[str(y) for y in range(date.today().year, 2025, -1)]]
-    assert "за 24 месеца" in html(app)
-    assert not any("2025" in c.value for c in app.caption)
+def field(where: tuple[str, str], month: str, version: int = 0) -> str:
+    """Ключът на полето за месеца."""
+    return forms.month_key(*where, month, version, entered=(*where, month) in Store().overrides())
 
 
-def test_phone_total_is_for_all_the_years(with_invoices):
-    """По договор 10 на месец от януари 2026, а за 2025 е въведен само юли. Предплатен бъдещ месец още не е „до момента“."""
-    this_month = mm.of(date.today())
-    Store().set_overrides({("phone", "common", "2026-03"): 25.0, ("phone", "common", "2025-07"): 7.5,
-                           ("phone", "common", mm.add(this_month, 2)): 99.0})
-    Store().save_contract("phone", "common", "Yettel", date(2026, 1, 10), date(2028, 1, 9))
-    app = open_page("views/phone.py")
-    total = 7.5 + 10.0 * len(mm.span("2026-01", this_month)) + 15
-    assert f'aria-label="{ui.num(total)} € общо до момента"'.replace(ui.NBSP, " ") in html(app)
-    assert f"Общо до момента {ui.num(total)} €".replace(ui.NBSP, " ") in html(app) and "За 2025<b>7,50 €</b>" in html(app)
+def months_shown(app: AppTest, where: tuple[str, str]) -> list[str]:
+    """Месеците, за които има поле."""
+    middle = f"_{where[0]}_{where[1]}_"
+    keys = [str(t.key) for t in app.text_input]
+    return sorted(k.split(middle)[1][:7] for k in keys if k.startswith("pay_") and middle in k)
 
 
-def test_phone_month_is_written_from_the_dashboard(with_invoices):
-    app = open_page(PAGES[0])
-    month = mm.of(date.today())
-    assert app.text_input(key=f"phone_amount_{month}").value == "10,00"
-    app.button(key=f"phone_save_{month}").click().run()  # по договор: един клик
-    assert not app.exception and Store().overrides() == {("phone", "common", month): 10.0}
-    assert not [b for b in app.button if str(b.key).startswith("phone_save_")]
+def prices(where: tuple[str, str]) -> list[tuple]:
+    return [(r["amount"], r["per"], r["speed_mbps"], r["valid_from"]) for r in Store().recurring()
+            if (r["service"], r["property"]) == where]
 
-
-def test_contract_that_ends_soon_is_on_the_dashboard(with_invoices):
-    today = date.today()
-    Store().save_contract("phone", "common", "Yettel", today - timedelta(days=700), today + timedelta(days=20))
-    Store().save_contract("internet", "lyulin", "Vivacom", None, today + timedelta(days=200))
-    app = open_page(PAGES[0])
-    (warning,) = [w.value for w in app.warning if "договорът" in w.value]
-    assert "Телефон, Yettel" in warning and "още 20 дни" in warning
-    tables = " ".join(h.proto.body for h in app.get("html"))
-    assert "Интернет Люлин, Vivacom" in tables
-    app = open_page("views/phone.py")
-    assert any("Нов договор" in w.value for w in app.warning)
-
-
-def test_new_contract_from_the_window(with_invoices):
-    today = date.today()
-    app = open_page("views/phone.py")
-    next(b for b in app.button if b.label == "Въведи договора").click().run()
-    app.selectbox(key="operator_phone_common_new").set_value("Yettel").run()
-    app.date_input(key="signed_phone_common_new").set_value(today).run()
-    app.button(key="term_24_phone_common_new").click().run()
-    app.text_input(key="fee_phone_common_new").set_value("12,50").run()
-    app.button(key="save_phone_common_new").click().run()
-    assert not app.exception
-    (contract,) = Store().contracts()
-    assert (contract["operator"], contract["signed"], contract["expires"]) == ("Yettel", today, mm.later(today, 24))
-    prices = [(r["amount"], r["valid_from"]) for r in Store().recurring() if r["service"] == "phone"]
-    assert prices == [(10.0, "2026-01"), (12.5, mm.of(today))]
-
-
-# ---------- интернет ----------
 
 def total_of(app: AppTest) -> str:
     """Числото на брояча горе."""
     return html(app).split('aria-label="')[1].split('"')[0]
 
 
-def test_internet_fields_are_edited_in_place(with_invoices):
-    app = open_page("views/internet.py")
-    assert total_of(app) == "120,00 € на година" and app.text_input(key="price_internet_lyulin_0").value == "60,00"
-    assert app.button(key="save_internet_lyulin_0").disabled  # още няма какво да се записва
-    app.text_input(key="price_internet_lyulin_0").set_value("72").run()
-    app.text_input(key="speed_internet_lyulin_0").set_value("300").run()
-    assert any("Поправя цената, въведена от януари 2026" in c.value for c in app.caption)
-    app.button(key="save_internet_lyulin_0").click().run()
-    assert not app.exception and total_of(app) == "132,00 € на година"
-    mine = [(r["amount"], r["speed_mbps"], r["valid_from"]) for r in Store().recurring()
-            if (r["service"], r["property"]) == ("internet", "lyulin")]
-    assert mine == [(72.0, 300.0, "2026-01")]
+def test_phone_month_is_written_in_its_own_field(with_invoices):
+    app = open_page("views/phone.py")
+    assert app.text_input(key=field(PHONE, THIS_MONTH)).placeholder == "10,00"  # по договор, още не е въведен
+    app.text_input(key=field(PHONE, THIS_MONTH)).set_value("15,30").run()
+    assert Store().overrides() == {} and any("празно → 15,30" in c.value for c in app.caption)
+    app.button(key="phone_save").click().run()
+    assert not app.exception and Store().overrides() == {(*PHONE, THIS_MONTH): 15.3}
+    assert app.text_input(key=field(PHONE, THIS_MONTH, 1)).value == "15,30"
+    app.text_input(key=field(PHONE, THIS_MONTH, 1)).set_value("").run()
+    app.button(key="phone_save").click().run()
+    assert Store().overrides() == {}  # изтритата сума пак е тази по договора
 
 
-def test_new_internet_price_keeps_the_old_months(with_invoices):
-    app = open_page("views/internet.py")
-    app.text_input(key="price_internet_ovcha_kupel_0").set_value("84,00").run()
-    app.selectbox(key="since_internet_ovcha_kupel_0").set_value("2026-12").run()
-    app.selectbox(key="operator_internet_ovcha_kupel_0").set_value("Vivacom").run()
-    app.date_input(key="expires_internet_ovcha_kupel_0").set_value(date(2027, 11, 30)).run()
-    app.button(key="save_internet_ovcha_kupel_0").click().run()
+def test_older_year_is_added_and_takes_leva(with_invoices):
+    app = open_page("views/phone.py")
+    assert min(months_shown(app, PHONE)) == "2026-01"
+    app.button(key="phone_add_year").click().run()
+    app.text_input(key=field(PHONE, "2025-11")).set_value("22 лв").run()
+    app.button(key="phone_save").click().run()
+    assert not app.exception and Store().overrides() == {(*PHONE, "2025-11"): 11.25}
+
+
+def test_wrong_amount_is_not_saved(with_invoices):
+    app = open_page("views/phone.py")
+    app.text_input(key=field(PHONE, "2026-05")).set_value("12").run()  # и вярната сума чака, докато грешната не се оправи
+    app.text_input(key=field(PHONE, THIS_MONTH)).set_value("около 10").run()
+    app.button(key="phone_save").click().run()
+    assert Store().overrides() == {} and any("„около 10“ не е сума" in m.value for m in app.markdown)
+    app.button(key="phone_cancel").click().run()
+    assert app.text_input(key=field(PHONE, THIS_MONTH, 1)).value == ""
+
+
+def test_paid_as_agreed_is_one_click(with_invoices):
+    app = open_page("views/phone.py")
+    next_month = mm.add(THIS_MONTH, 1)
+    app.text_input(key=field(PHONE, next_month)).set_value("12").run()  # написаното в другите полета не се губи
+    app.button(key="phone_confirm").click().run()
+    assert not app.exception and Store().overrides() == {(*PHONE, THIS_MONTH): 10.0, (*PHONE, next_month): 12.0}
+    assert not [b for b in app.button if b.key == "phone_confirm"]
+
+
+def test_months_are_there_until_the_contract_ends(with_invoices):
+    """Договорът свършва след два месеца: полетата са до края му, и за идната година."""
+    end = mm.bounds(mm.add(THIS_MONTH, 2))[1]
+    Store().save_contract(*PHONE, "Yettel", mm.later(end, -24) + timedelta(days=1), end)
+    app = open_page("views/phone.py")
+    shown = months_shown(app, PHONE)
+    assert shown == mm.span(f"{end.year - 2}-01", mm.of(end))
+    assert app.text_input(key=field(PHONE, mm.of(end))).placeholder == "10,00"
+    assert f"до {end:%d.%m}" in html(app) and "още 20,00 € до края на договора" in html(app)
+    app.text_input(key=field(PHONE, mm.of(end))).set_value("12,75").run()
+    app.button(key="phone_save").click().run()
+    assert Store().overrides() == {(*PHONE, mm.of(end)): 12.75} and "още 10,00 € до края на договора" in html(app)
+
+
+def test_new_contract_adds_rows(with_invoices):
+    """„Като въведа нов договор, трябва да се добавят нови редове“: с датите и срока от стария е едно „Запази“."""
+    end = mm.bounds(mm.add(THIS_MONTH, 1))[1]
+    signed = end - timedelta(days=700)
+    Store().save_contract(*PHONE, "Yettel", signed, end)
+    app = open_page("views/phone.py")
+    before = months_shown(app, PHONE)
+    app.button(key="contract_new_phone_common").click().run()
+    app.text_input(key="price_phone_common_new").set_value("14").run()
+    app.button(key="save_phone_common_new").click().run()
     assert not app.exception
-    assert [(r["amount"], r["valid_from"]) for r in Store().recurring() if r["property"] == "ovcha_kupel"] == [
-        (60.0, "2026-10"), (84.0, "2026-12")]
-    (contract,) = Store().contracts()
-    assert (contract["service"], contract["operator"], contract["expires"]) == ("internet", "Vivacom", date(2027, 11, 30))
+    starts, ends = end + timedelta(days=1), contracts.end_after(end + timedelta(days=1), 24)
+    assert [(c["operator"], c["signed"], c["expires"]) for c in Store().contracts()][1:] == [("Yettel", starts, ends)]
+    assert max(before) == mm.of(end) and months_shown(app, PHONE) == mm.span(min(before), mm.of(ends))
+    since = min("2026-01", contracts.first_bill(signed))  # „плащах толкова и преди това“: от първата сметка по договора
+    assert prices(PHONE) == [(10.0, "month", None, since), (14.0, "month", None, mm.of(starts))]
+    assert app.text_input(key=field(PHONE, mm.of(ends))).placeholder == "14,00"
+    assert "След него: **Yettel**" in " ".join(m.value for m in app.markdown)
+
+
+def test_first_contract_from_the_window(with_invoices):
+    app = open_page("views/phone.py")
+    app.button(key="contract_new_phone_common").click().run()
+    save = "save_phone_common_new"
+    app.button(key=save).click().run()
+    assert [e.value for e in app.error] == ["Избери оператора."]
+    app.selectbox(key="operator_phone_common_new").set_value("A1").run()
+    app.button(key=save).click().run()
+    assert [e.value for e in app.error] == ["Избери кога започва договорът."]
+    app.date_input(key="signed_phone_common_new").set_value(date(2026, 4, 1)).run()
+    app.button_group(key="term_phone_common_new").set_value("date").run()
+    app.date_input(key="expires_phone_common_new").set_value(date(2026, 3, 1)).run()
+    app.button(key=save).click().run()
+    assert "преди да е започнал" in app.error[0].value and Store().contracts() == []
+    app.button_group(key="term_phone_common_new").set_value("24").run()
+    app.text_input(key="price_phone_common_new").set_value("десет").run()
+    app.button(key=save).click().run()
+    assert "„десет“ не е сума" in app.error[0].value and Store().contracts() == []
+    app.text_input(key="price_phone_common_new").set_value("10,00").run()
+    app.button(key=save).click().run()
+    (mine,) = Store().contracts()
+    assert (mine["operator"], mine["signed"], mine["expires"]) == ("A1", date(2026, 4, 1), date(2028, 3, 31))
+    assert prices(PHONE) == [(10.0, "month", None, "2026-01")]  # цената не е сменяна
+
+
+def test_contract_is_corrected_and_deleted_with_its_price(with_invoices):
+    end = mm.bounds(mm.add(THIS_MONTH, 1))[1]
+    store, starts = Store(), end + timedelta(days=1)
+    store.load_seed(config.SEED_FILE)
+    store.save_contract(*PHONE, "Yettel", end - timedelta(days=20), end)
+    store.save_contract(*PHONE, "A1", starts, contracts.end_after(starts, 12))
+    store.set_tariff(*PHONE, 14.0, "month", contracts.first_bill(starts))
+    old, new = store.contracts()
+    app = open_page("views/phone.py")
+    app.button(key="contract_fix_phone_common").click().run()  # сегашният: крайната му дата не е точно 24 месеца
+    key = f"phone_common_{old['id']}"
+    assert app.date_input(key=f"expires_{key}").value == end
+    app.button_group(key=f"term_{key}").set_value("open").run()
+    app.button(key=f"save_{key}").click().run()
+    assert not app.exception and store.contracts()[0]["expires"] is None
+    app.button(key=f"contract_edit_{new['id']}").click().run()  # следващият е в „Всички договори“
+    key = f"phone_common_{new['id']}"
+    assert app.checkbox(key=f"drop_price_{key}").value
+    app.button(key=f"drop_{key}").click().run()
+    assert not app.exception and [c["operator"] for c in store.contracts()] == ["Yettel"]
+    assert prices(PHONE) == [(10.0, "month", None, "2026-01")]
+
+
+def test_phone_page_has_no_years_before_the_contract(with_invoices):
+    """Нулите за старите години са въведени от човек, за да ги махне. Вече ги няма и без тях."""
+    Store().set_overrides({(*PHONE, m): 0.0 for m in mm.span("2025-06", "2025-12")})
+    Store().save_contract(*PHONE, "Yettel", date(2026, 4, 16), date(2028, 4, 15))
+    app = open_page("views/phone.py")
+    assert min(months_shown(app, PHONE)) == "2026-01" and max(months_shown(app, PHONE)) == max("2028-04", THIS_MONTH)
+    assert "за 24 месеца" in html(app)
+
+
+def test_phone_total_is_for_all_the_years(with_invoices):
+    """По договор 10 на месец от януари 2026, а за 2025 е въведен само юли. Платеното предварително също е платено."""
+    Store().set_overrides({(*PHONE, "2026-03"): 25.0, (*PHONE, "2025-07"): 7.5, (*PHONE, mm.add(THIS_MONTH, 2)): 99.0})
+    Store().save_contract(*PHONE, "Yettel", date(2026, 1, 10), date(2028, 1, 9))
+    app = open_page("views/phone.py")
+    total = 7.5 + 10.0 * len(mm.span("2026-01", THIS_MONTH)) + 15 + 99
+    shown = f"{ui.num(total)} €".replace(ui.NBSP, " ")
+    assert total_of(app) == f"{shown} общо до момента" and f"Общо до момента {shown}" in html(app)
+    assert "За 2025<b>7,50 €</b>" in html(app)
+
+
+def test_phone_month_is_written_from_the_dashboard(with_invoices):
+    app = open_page(PAGES[0])
+    assert app.text_input(key=f"phone_amount_{THIS_MONTH}").value == "10,00"
+    app.button(key=f"phone_save_{THIS_MONTH}").click().run()  # по договор: един клик
+    assert not app.exception and Store().overrides() == {(*PHONE, THIS_MONTH): 10.0}
+    assert not [b for b in app.button if str(b.key).startswith("phone_save_")]
+
+
+def test_contract_that_ends_soon_is_on_the_dashboard(with_invoices):
+    today = date.today()
+    Store().save_contract(*PHONE, "Yettel", today - timedelta(days=700), today + timedelta(days=20))
+    Store().save_contract(*LYULIN, "Vivacom", None, today + timedelta(days=200))
+    app = open_page(PAGES[0])
+    (warning,) = [w.value for w in app.warning if "договорът" in w.value]
+    assert "Телефон, Yettel" in warning and "още 20 дни" in warning
+    assert "Интернет Люлин, Vivacom" in html(app)
+    app = open_page("views/phone.py")
+    assert any("Нов договор" in w.value for w in app.warning)
+
+
+def test_internet_has_the_same_months_for_every_flat(with_invoices):
+    """Договорът в Люлин е до март, в Овча купел още няма: там месеците са до края на идната година."""
+    end = mm.bounds(mm.add(THIS_MONTH, 3))[1]
+    Store().save_contract(*LYULIN, "Vivacom", mm.later(end, -12) + timedelta(days=1), end)
+    app = open_page("views/internet.py")
+    assert total_of(app) == "120,00 € на година"
+    assert max(months_shown(app, LYULIN)) == mm.of(end)
+    assert max(months_shown(app, OVCHA)) == f"{date.today().year + 1}-12"
+    assert "100 Mbps" in cards(app)["Люлин"] and "Vivacom" in cards(app)["Люлин"] and "50 Mbps" in cards(app)["Овча купел"]
+    app.text_input(key=field(LYULIN, mm.of(end))).set_value("6,20").run()
+    app.text_input(key=field(OVCHA, THIS_MONTH)).set_value("7").run()
+    app.button(key="internet_save").click().run()
+    assert not app.exception and Store().overrides() == {(*LYULIN, mm.of(end)): 6.2, (*OVCHA, THIS_MONTH): 7.0}
+
+
+def test_payment_at_once_is_split_by_month(with_invoices):
+    """Интернетът се плаща наведнъж. 66 € в един месец при 5 € на месец иначе биха се броили до другите единайсет."""
+    app = open_page("views/internet.py")
+    month = mm.add(THIS_MONTH, 1)
+    app.text_input(key=field(LYULIN, month)).set_value("66").run()
+    app.button(key="internet_save").click().run()
+    assert Store().overrides() == {}  # клик направо от полето: първо пита за колко месеца е
+    assert any("За колко месеца си платил наведнъж?" in m.value for m in app.markdown)
+    app.button(key="internet_split_go").click().run()
+    months = mm.span(month, mm.add(month, 11))
+    assert not app.exception and Store().overrides() == {(*LYULIN, m): 5.5 for m in months}
+    assert set(months) <= set(months_shown(app, LYULIN))
+
+
+def test_large_amount_can_be_for_one_month_only(with_invoices, monkeypatch):
+    app = open_page("views/internet.py")
+    app.text_input(key=field(LYULIN, THIS_MONTH)).set_value("40").run()
+    monkeypatch.setattr(forms, "UNSEEN", 0)  # въпросът вече е прочетен
+    app.button(key="internet_save").click().run()
+    assert not app.exception and Store().overrides() == {(*LYULIN, THIS_MONTH): 40.0}
+
+
+def test_internet_contract_keeps_the_previous_one(with_invoices):
+    """Подновен с друга скорост и цена: старият остава в историята, а месеците преди него са по старата цена."""
+    app = open_page("views/internet.py")
+    app.button(key="contract_new_internet_ovcha_kupel").click().run()
+    key = "internet_ovcha_kupel_new"
+    app.selectbox(key=f"operator_{key}").set_value("Vivacom").run()
+    app.date_input(key=f"signed_{key}").set_value(date(2026, 10, 1)).run()
+    app.button(key=f"save_{key}").click().run()
+    assert [(c["signed"], c["expires"]) for c in Store().contracts()] == [(date(2026, 10, 1), date(2027, 9, 30))]
+    assert prices(OVCHA) == [(60.0, "year", 50.0, "2026-10")]
+    app.button(key="contract_new_internet_ovcha_kupel").click().run()
+    app.date_input(key=f"signed_{key}").set_value(date(2027, 10, 1)).run()
+    app.text_input(key=f"price_{key}").set_value("84").run()
+    app.text_input(key=f"speed_{key}").set_value("300").run()
+    app.button(key=f"save_{key}").click().run()
+    assert not app.exception and [c["expires"] for c in Store().contracts()] == [date(2027, 9, 30), date(2028, 9, 30)]
+    assert prices(OVCHA) == [(60.0, "year", 50.0, "2026-10"), (84.0, "year", 300.0, "2027-10")]
+    assert "Всички договори" in cards(app) and max(months_shown(app, OVCHA)) == max("2028-09", THIS_MONTH)
+
+
+def test_internet_price_and_speed_from_the_window(with_invoices):
+    app = open_page("views/internet.py")
+    app.button(key="contract_price_internet_lyulin").click().run()
+    app.text_input(key="price_internet_lyulin").set_value("72").run()
+    app.text_input(key="speed_internet_lyulin").set_value("300").run()
+    app.selectbox(key="since_internet_lyulin").set_value("2026-01").run()
+    assert any("Поправя цената, въведена от януари 2026" in c.value for c in app.caption)
+    app.button(key="set_internet_lyulin").click().run()
+    assert not app.exception and prices(LYULIN) == [(72.0, "year", 300.0, "2026-01")]
+    assert total_of(app) == "132,00 € на година"
+
+
+def test_entrance_fee_months(with_invoices):
+    Store().load_seed(config.SEED_FILE)
+    Store().set_tariff("entrance", "lyulin", 3.0, "month", "2026-01")
+    app = open_page("views/fixed.py")
+    assert "Входна такса по месеци" in cards(app)
+    app.text_input(key=field(("entrance", "lyulin"), "2026-05")).set_value("4,50").run()
+    app.button(key="fixed_save").click().run()
+    assert not app.exception and Store().overrides() == {("entrance", "lyulin", "2026-05"): 4.5}
+    assert prices(("entrance", "lyulin")) == [(3.0, "month", None, "2026-01")]
 
 
 # ---------- данъци ----------
 
-def field(item: int, year: int, version: int = 0) -> str:
+def tax_field(item: int, year: int, version: int = 0) -> str:
     return f"tax_{Store().taxes()[item]['id']}_{year}_{version}"
 
 
@@ -455,24 +617,25 @@ def test_taxes_are_summed_while_typing_and_saved_with_the_button(with_invoices):
     Store().save_tax_item("Кола", "1234А1", "common")
     app, year = open_page("views/taxes.py"), date.today().year
     assert total_of(app) == f"40,00 € за {year}"
-    app.text_input(key=field(1, year)).set_value("19,5").run()
-    app.text_input(key=field(0, year)).set_value("41").run()
+    app.text_input(key=tax_field(1, year)).set_value("19,5").run()
+    app.text_input(key=tax_field(0, year)).set_value("41").run()
     assert "<span class='b-strong'>60,50</span>" in html(app)  # общото още преди „Запази“
     assert Store().taxes()[1]["amounts"] == {} and any("Незапазено: Жилище" in c.value for c in app.caption)
     app.button(key="taxes_save").click().run()
     assert not app.exception and total_of(app) == f"60,50 € за {year}"
     assert [i["amounts"] for i in Store().taxes()] == [{year: 41.0}, {year: 19.5}]
-    app.text_input(key=field(1, year, 1)).set_value("").run()  # изтритата сума вече не се брои
+    app.text_input(key=tax_field(1, year, 1)).set_value("").run()  # изтритата сума вече не се брои
     app.button(key="taxes_save").click().run()
     assert total_of(app) == f"41,00 € за {year}" and Store().taxes()[1]["amounts"] == {}
 
 
 def test_wrong_tax_is_not_saved(with_invoices):
     app, year = open_page("views/taxes.py"), date.today().year
-    app.text_input(key=field(0, year)).set_value("много").run()
-    assert app.button(key="taxes_save").disabled and any("„много“ не е сума" in m.value for m in app.markdown)
+    app.text_input(key=tax_field(0, year)).set_value("много").run()
+    app.button(key="taxes_save").click().run()
+    assert Store().taxes()[0]["amounts"] == {2026: 40.0} and any("„много“ не е сума" in m.value for m in app.markdown)
     app.button(key="taxes_cancel").click().run()
-    assert app.text_input(key=field(0, year, 1)).value == "40,00"
+    assert app.text_input(key=tax_field(0, year, 1)).value == "40,00"
 
 
 def test_taxed_object_is_added_changed_and_removed(with_invoices):

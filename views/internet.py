@@ -1,9 +1,9 @@
-"""Интернет: цена, скорост и договор за всеки апартамент, с общото на месец и на година."""
+"""Интернет: договорът и цената за всеки апартамент и платеното по месеци до края му."""
 from datetime import date
 
 import streamlit as st
 
-from bills import contracts, forms, insights, theme, ui
+from bills import forms, insights, panels, theme, ui
 from bills import months as mm
 from bills.config import COMMON
 from bills.ui import eur, num
@@ -32,15 +32,17 @@ with right:
             st.caption(f"1 Mbps на година излиза {eur(low)} в {names[best.property]} и {eur(high)} в "
                        f"{names[worst.property]}: {num(high / low, 1)} пъти по-скъпо за същата скорост.")
 
-# ---------- полетата ----------
+# ---------- договорите ----------
 
-shown = list(dict.fromkeys([p for p in names if p != COMMON] + [c.property for c in plans]))
+shown = list(dict.fromkeys([p for p in names if p != COMMON] + [c.property for c in plans]
+                           + [c["property"] for c in agreements if c["service"] == "internet"]))
 for start in range(0, len(shown), 2):
     for column, prop in zip(st.columns(2, gap="medium"), shown[start:start + 2]):
-        contract = contracts.current(agreements, "internet", prop, today)
-        until = contract["expires"] if contract else None
-        with column.card(names[prop], caption=f"Договорът изтича на {ui.day(until)}, {contracts.left(until, today)}"
-                         if until else None):
-            forms.internet(prop)
+        panels.contract_card(column.card(names[prop]), "internet", prop, today)
 
-forms.months_with_other_amount(["internet"], "internet")
+# ---------- въвеждане ----------
+
+with st.card("Колко платих", caption="Пиши направо в месеца. Сивата сума е по договора: годишната, разделена на 12."):
+    forms.paid_by_month("internet", [("internet", p) for p in shown])
+
+panels.contract_history("internet", today)

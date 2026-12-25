@@ -2,10 +2,16 @@ import os
 import shutil
 import sys
 import tempfile
+from datetime import datetime
 from pathlib import Path
 
 import pytest
 import streamlit as st
+import time_machine
+
+# Измислените фактури свършват през ноември 2026. С истинския часовник след месец те вече щяха да липсват и тестовете да
+# падат от само себе си. Друга дата: TEST_NOW=2027-02-28T12:00:00+00:00 pytest tests/test_payments.py
+time_machine.travel(datetime.fromisoformat(os.environ.get("TEST_NOW", "2026-12-24T12:00:00+00:00")), tick=True).start()
 
 # Преди първия import: страниците работят с временни папки, никога с истинските данни
 os.environ["DATA_DIR"] = tempfile.mkdtemp(prefix="bills-test-")

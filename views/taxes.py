@@ -86,7 +86,7 @@ with card, st.container(gap=None):
             saved, (amount, assumed) = item["amounts"].get(year), due(item, year)
             text = fields.text_input(f"{item['label']}, {year}", value="" if saved is None else num(saved), width=YEAR,
                                      placeholder=num(amount) if assumed else "", label_visibility="collapsed",
-                                     key=f"tax_{item['id']}_{year}_{version}").strip()
+                                     autocomplete="off", key=f"tax_{item['id']}_{year}_{version}").strip()
             typed = parse_amount(text)
             if text and typed is None:
                 wrong.append(text)
@@ -110,17 +110,4 @@ with card, st.container(gap=None):
 
 if items:
     with card:
-        row = st.container(horizontal=True, vertical_alignment="center")
-        if row.button("Запази", type="primary", disabled=not changes or bool(wrong), key="taxes_save"):
-            store.set_taxes(changes)
-            st.session_state["taxes_version"] += 1
-            st.toast("Запазено")
-            st.rerun()
-        if (changes or wrong) and row.button("Откажи", type="tertiary", key="taxes_cancel"):
-            st.session_state["taxes_version"] += 1
-            st.rerun()
-        if wrong:
-            row.markdown(f":red[„{wrong[0]}“ не е сума. Напиши я така: 12,50]")
-        elif texts:
-            more = f" и още {len(texts) - 2}" if len(texts) > 2 else ""
-            row.caption(f"Незапазено: {'; '.join(texts[:2])}{more}")
+        forms.save_bar("taxes", changes, texts, wrong, store.set_taxes)

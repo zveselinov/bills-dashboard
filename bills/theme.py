@@ -59,7 +59,12 @@ def property_color(t: Tokens, key: str, order: list[str]) -> str:
 def css(t: Tokens) -> str:
     return f"""
 <style>
-.block-container, [data-testid="stMainBlockContainer"] {{ max-width: 1240px; padding-top: 4.5rem; }}
+/* на голям монитор страницата е по-широка, а менюто започва там, където и тя, вместо в ъгъла на екрана */
+:root {{ --page: clamp(1240px, 60vw, 1600px); }}
+.block-container, [data-testid="stMainBlockContainer"] {{ max-width: var(--page); padding-top: 4.5rem; }}
+@media (min-width: 1240px) {{
+  [data-testid="stToolbar"] {{ padding-left: calc((100vw - var(--page)) / 2 + 5rem - 24px); }}
+}}
 .stCard {{ background: {t.surface}; }}
 .b-muted {{ color: {t.muted}; }}
 .b-num {{ font-variant-numeric: tabular-nums; }}
@@ -84,8 +89,9 @@ def css(t: Tokens) -> str:
 .b-bars u {{ display: block; height: 8px; border-radius: 0 4px 4px 0; text-decoration: none; min-width: 2px; }}
 .b-bars span:nth-child(3n) {{ text-align: right; font-weight: 600; font-variant-numeric: tabular-nums; }}
 
-.b-stats {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(138px, 1fr)); gap: 1.2rem 1.5rem;
+.b-stats {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 1.2rem 1.5rem;
             border-top: 1px solid {t.grid}; border-bottom: 1px solid {t.grid}; padding: 1rem 0; margin: .4rem 0; }}
+.b-stats.even {{ grid-template-columns: 1fr 1fr; }}
 .b-stats div > b {{ display: block; font-size: 1.55rem; line-height: 1.25; font-weight: 700; }}
 .b-stats small {{ color: {t.muted}; font-size: .9rem; }}
 
@@ -116,6 +122,30 @@ table.b-table tr.sum td {{ font-weight: 700; border-top: 1px solid {t.axis}; }}
 [class*="st-key-line_tax_"] input {{ text-align: right; font-variant-numeric: tabular-nums; }}
 [class*="st-key-line_tax_"] input::placeholder {{ font-style: italic; }}
 [class*="st-key-line_tax_fields_"] {{ border-top: 0; padding: 0 0 .7rem; justify-content: flex-end; }}
+
+/* платено по месеци: едни и същи колони за имената на месеците и за всяка година */
+[class*="st-key-payments_"] {{ overflow-x: auto; padding: 0 2px; }}
+[class*="st-key-payrow_"] {{
+  display: grid; grid-template-columns: 4rem repeat(12, minmax(0, 1fr)) 7.2rem; gap: .35rem; align-items: center;
+  padding: .2rem 0; min-width: 930px;  /* в тесен прозорец се превърта настрани, а годината остава на място */
+}}
+[class*="st-key-payrow_"] > :first-child {{
+  position: sticky; left: -2px; z-index: 1; align-self: stretch; display: flex; align-items: center; background: {t.surface};
+}}
+[class*="st-key-payrow_"] > *, [class*="st-key-paysmall_"] > * {{ width: 100% !important; min-width: 0; }}
+[class*="st-key-payrow_"] > :last-child {{ grid-column: -2 / -1; }}
+[class*="st-key-payrow_"] small {{ font-size: .85rem; line-height: 1.2; }}
+[class*="st-key-paysmall_"] {{
+  display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: .3rem .4rem; padding: .7rem 0;
+  border-top: 1px solid {t.grid};
+}}
+[class*="st-key-paysmall_"] > :first-child {{ grid-area: 1 / 1 / 2 / 3; }}
+[class*="st-key-paysmall_"] > :last-child {{ grid-area: 1 / 3 / 2 / 5; }}
+[class*="st-key-pay_"] input {{ text-align: right; font-variant-numeric: tabular-nums; padding: 0 .5rem 0 .2rem; }}
+[class*="st-key-pay_"] input::placeholder {{ font-style: italic; }}
+[class*="st-key-pay_now_"] [data-testid="stTextInputRootElement"] {{ border-color: {t.muted}; }}
+[class*="st-key-pay_soon_"] [data-testid="stTextInputRootElement"] {{ border-style: dashed; background: transparent; }}
+.b-flat {{ font-weight: 700; padding: .8rem 0 .2rem; }}
 
 /* колко от срока на договора е минал */
 .b-term {{ margin: .2rem 0 .9rem; }}
@@ -162,6 +192,12 @@ table.b-table tr.sum td {{ font-weight: 700; border-top: 1px solid {t.axis}; }}
   color: {t.surface};
 }}
 
+/* „Запази“ изпъква чак когато има какво да се записва. Дотогава е тих, но работи: клик направо от полето не се губи */
+[class*="st-key-save_bar_"]:not(:has([class*="_cancel"])) [data-testid="stBaseButton-primary"] {{
+  background: transparent; border-color: {t.axis};
+}}
+[class*="st-key-save_bar_"]:not(:has([class*="_cancel"])) [data-testid="stBaseButton-primary"] * {{ color: {t.muted}; }}
+
 /* избраните стойности във филтъра */
 [data-testid="stMultiSelect"] [data-tag], [data-testid="stMultiSelect"] [data-tag] * {{
   background-color: {t.grid}; color: {t.ink};
@@ -175,6 +211,7 @@ table.b-table tr.sum td {{ font-weight: 700; border-top: 1px solid {t.axis}; }}
 [data-testid="stFileUploaderDropzoneInstructions"]::after {{ content: "или ги провлачи тук"; color: {t.muted}; }}
 
 @media (max-width: 640px) {{
+  [class*="st-key-save_bar_"] .b-r {{ white-space: normal; text-align: left; }}
   .b-meter i {{ font-size: 2.5rem; min-width: 1.75rem; }}
   .b-meter b {{ font-size: 2.2rem; }}
   .b-indent:not(.b-r) {{ padding-left: .6rem; }}

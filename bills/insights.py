@@ -1,7 +1,7 @@
 """Какво стои зад числата: цена или потребление, студ или повече топлене, какво предстои."""
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date
 
@@ -240,12 +240,13 @@ def at_current_prices(rows: pd.DataFrame) -> float:
     return float(rows["amount"].sum() + dearer.sum())
 
 
-def next_year(ledger: Ledger, recurring: list[dict], taxes: list[dict], prop: str | None = None) -> float | None:
+def next_year(ledger: Ledger, recurring: list[dict], taxes: list[dict], prop: str | None = None,
+              overrides: Mapping[tuple[str, str, str], float] | None = None) -> float | None:
     """Следващите 12 месеца: ток, вода и парно колкото през последната година, но по сегашните цени.
 
-    Постоянните разходи са по вече известните цени за всеки месец, еднократните не се повтарят. Сметка само с два месеца
-    данни влиза с дванайсет такива. Това не важи за парното: два зимни месеца не са година, затова без пълни 12 месеца
-    парно прогноза няма.
+    Постоянните разходи са по вече известните цени за всеки месец, а въведеното за месец напред (overrides) е точната му
+    сума. Еднократните не се повтарят. Сметка само с два месеца данни влиза с дванайсет такива. Това не важи за парното:
+    два зимни месеца не са година, затова без пълни 12 месеца парно прогноза няма.
     """
     last = ledger.last_complete(prop) or ledger.months[-1]  # сметките за новия месец идват една по една
     past, ahead = mm.span(mm.add(last, -11), last), mm.span(mm.add(last, 1), mm.add(last, 12))
@@ -261,7 +262,7 @@ def next_year(ledger: Ledger, recurring: list[dict], taxes: list[dict], prop: st
         total += 12 * at_current_prices(mine) / len(known)
     for (p, service), tariffs in group_recurring(recurring).items():
         if prop in (None, p) and service in ledger.services:
-            total += sum(monthly_amount(tariff_for(tariffs, m)[0]) for m in ahead)
+            total += sum((overrides or {}).get((service, p, m), monthly_amount(tariff_for(tariffs, m)[0])) for m in ahead)
     if "tax" in ledger.services:
         total += sum((tax_amount(item, int(m[:4]))[0] or 0.0) / 12
                      for item in taxes if prop in (None, item["property"]) for m in ahead)

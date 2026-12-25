@@ -6,8 +6,8 @@ import zipfile
 
 import pandas as pd
 
-from . import contracts, library, phone
-from .config import DOC_TYPES, PROVIDERS, SERVICES
+from . import contracts, library, payments
+from .config import DOC_TYPES, PROVIDERS, RECURRING, SERVICES
 from .ledger import Ledger
 from .store import Store
 
@@ -33,22 +33,25 @@ def documents_frame(docs: list[dict], names: dict[str, str]) -> pd.DataFrame:
     } for d in docs])
 
 
-def phone_frame(store: Store) -> pd.DataFrame:
-    """Всичко въведено за телефона, без нулите за годините преди него."""
-    agreements = store.contracts()
-    first = phone.beginning(agreements, "")
-    return pd.DataFrame([{
-        "Месец": month, "Платено, €": amount, "По договор, €": phone.usual(store.recurring(), month),
-        "Оператор": contracts.operator_in(agreements, *phone.PHONE, month),
-    } for month, amount in phone.entered(store.overrides()).items() if amount or month >= first],
-        columns=["Месец", "Платено, €", "По договор, €", "Оператор"])
+def paid_frame(store: Store, names: dict[str, str]) -> pd.DataFrame:
+    """Всичко въведено по месеци за телефона, интернета и таксите, без нулите за годините, преди да ги има."""
+    agreements, recurring, overrides = store.contracts(), store.recurring(), store.overrides()
+    rows = []
+    for service, prop in sorted({(s, p) for s, p, _ in overrides}, key=lambda x: (RECURRING.index(x[0]), x[1])):
+        first = contracts.beginnings(agreements).get((prop, service), "")
+        rows += [{
+            "Услуга": SERVICES[service], "Апартамент": names[prop], "Месец": month, "Платено, €": amount,
+            "По договор, €": payments.usual(recurring, service, prop, month),
+            "Оператор": contracts.operator_in(agreements, service, prop, month),
+        } for month, amount in payments.entered(overrides, service, prop).items() if amount or month >= first]
+    return pd.DataFrame(rows, columns=["Услуга", "Апартамент", "Месец", "Платено, €", "По договор, €", "Оператор"])
 
 
 def contracts_frame(store: Store, names: dict[str, str]) -> pd.DataFrame:
     return pd.DataFrame([{
         "Услуга": SERVICES[c["service"]], "Апартамент": names[c["property"]], "Оператор": c["operator"],
-        "Подписан": c["signed"], "Изтича": c["expires"], "Бележка": c["note"],
-    } for c in store.contracts()], columns=["Услуга", "Апартамент", "Оператор", "Подписан", "Изтича", "Бележка"])
+        "Начало": c["signed"], "Изтича": c["expires"], "Бележка": c["note"],
+    } for c in store.contracts()], columns=["Услуга", "Апартамент", "Оператор", "Начало", "Изтича", "Бележка"])
 
 
 def to_excel(book: Ledger, docs: list[dict], names: dict[str, str], store: Store) -> bytes:
@@ -60,7 +63,7 @@ def to_excel(book: Ledger, docs: list[dict], names: dict[str, str], store: Store
     with pd.ExcelWriter(buffer, engine="openpyxl") as xlsx:
         for sheet, frame, index in (("По месеци", wide, True), ("Всички редове", rows, False),
                                     ("Фактури", documents_frame(docs, names), False),
-                                    ("Телефон", phone_frame(store), False),
+                                    ("Платено", paid_frame(store, names), False),
                                     ("Договори", contracts_frame(store, names), False)):
             frame.to_excel(xlsx, sheet_name=sheet, index=index)
             ws = xlsx.sheets[sheet]

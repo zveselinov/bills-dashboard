@@ -129,7 +129,7 @@ table = pd.DataFrame([{
     "Апартамент": names.get(d["property"], "неизбран"),
     "Вид": DOC_TYPES[d["doc_type"]], "Номер": d["number"], "Издадена": d["issue_date"], "Срок": d["due_date"],
     "Количество": f"{num(d['consumption'], 3 if d['unit'] == 'MWh' else 2 if d['unit'] == 'm³' else 0)} {d['unit']}",
-    "Сума, €": round(d["total_eur"], 2), "По фактура": "" if d["currency"] == "EUR" else f"{num(d['total'])} лв.",
+    "Сума": round(d["total_eur"], 2), "По фактура": "" if d["currency"] == "EUR" else f"{num(d['total'])} лв.",
     "Платена": "да" if d["paid"] else "",
 } for d in listed])
 picked = st.dataframe(
@@ -138,7 +138,7 @@ picked = st.dataframe(
     column_config={"Услуга": st.column_config.TextColumn(width=110),
                    "Издадена": st.column_config.DateColumn(format="DD.MM.YYYY"),
                    "Срок": st.column_config.DateColumn(format="DD.MM.YYYY"),
-                   "Сума, €": st.column_config.NumberColumn(format="%.2f")}) if listed else None
+                   "Сума": st.column_config.NumberColumn(format="euro")}) if listed else None
 
 
 @st.cache_resource

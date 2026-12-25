@@ -1,20 +1,23 @@
-"""Всичко, което се въвежда на ръка: таблиците за писане, цената на постоянен разход и договорът с оператор."""
+"""Всичко, което се въвежда на ръка: платеното по месеци, цената на постоянен разход, договорът и таблиците за писане."""
 from __future__ import annotations
 
-from collections.abc import Collection
-from datetime import date
+import time
+from collections.abc import Callable, Mapping
+from datetime import date, timedelta
+from html import escape
 
 import pandas as pd
 import streamlit as st
 
-from . import contracts, ui
+from . import contracts, payments, theme, ui
 from . import months as mm
 from .config import COMMON, MONTHS_SHORT, SERVICES
-from .insights import recurring_name
-from .ledger import group_recurring, monthly_amount, tariff_for
+from .ledger import monthly_amount, tariff_for
+from .payments import Subscription
 from .ui import eur, num, parse_amount
 
 PER = {"месец": "month", "година": "year"}
+UNSEEN = 1.5  # секунди: толкова трябва, за да се прочете въпрос, преди отговорът да се брои
 LISTED = ("entrance", "other")  # постоянните разходи без собствен таб
 
 
@@ -60,16 +63,188 @@ def _date(where, label: str, value: date | None, key: str) -> date | None:
                             max_value=date(date.today().year + 10, 12, 31), key=key)
 
 
+def save_bar(name: str, changes: Mapping, told: list[str], wrong: list[str], save: Callable[[Mapping], None],
+             total: str = "", question: str = "") -> None:
+    """„Запази“, „Откажи“ и какво точно ще се запише. Нищо не отива в базата, преди да е натиснат „Запази“.
+
+    Бутонът е винаги активен. Клик в него направо от полето първо предава написаното, а неактивен бутон губи клика и
+    трябва да се натисне втори път. total: сборът, когато няма какво да се записва. question: какво да се види преди
+    записа, ако се е появило току-що.
+    """
+    row = st.container(horizontal=True, vertical_alignment="center", key=f"save_bar_{name}")
+    pressed = row.button("Запази", type="primary", key=f"{name}_save")
+    if pressed and question:
+        st.toast(question, icon=":material/help:")
+    elif pressed and changes and not wrong:
+        store_and_refresh(name, changes, save)
+    if (changes or wrong) and row.button("Откажи", type="tertiary", key=f"{name}_cancel"):
+        st.session_state[f"{name}_version"] += 1
+        st.rerun()
+    if wrong:
+        row.markdown(f":red[„{wrong[0]}“ не е сума. Напиши я така: 12,50]")
+    elif told:
+        more = f" и още {len(told) - 2}" if len(told) > 2 else ""
+        row.caption(f"Незапазено: {'; '.join(told[:2])}{more}")
+    else:
+        if pressed:
+            st.toast("Няма нищо ново за записване")
+        if total:
+            row.html(f"<div class='b-r'>{total}</div>", width="stretch")
+
+
+def store_and_refresh(name: str, changes: Mapping, save: Callable[[Mapping], None], done: str = "Запазено") -> None:
+    save(changes)
+    st.session_state[f"{name}_version"] += 1  # нов ключ: полетата показват записаното
+    st.toast(done)
+    st.rerun()
+
+
+# ---------- колко платих, месец по месец ----------
+
+def month_key(service: str, prop: str, month: str, version: int = 0, entered: bool = False) -> str:
+    """Ключът на полето. По „now“ и „soon“ CSS-ът различава този месец и бъдещите, които още не са въведени."""
+    now = mm.of(date.today())
+    when = "now" if month == now else "soon" if month > now and not entered else "past"
+    return f"pay_{when}_{service}_{prop}_{month}_{version}"
+
+
+def paid_by_month(name: str, pairs: list[Subscription], confirmed: dict[tuple[str, str, str], float] | None = None) -> None:
+    """„Колко платих“: по едно поле за всеки месец, от първата година до края на последния договор.
+
+    Нов договор сам добавя редове до края си. Сивата сума още не е въведена: до днес се смята за платена по договора, а
+    за бъдещ месец е само колко се очаква. Написаното е платено, и когато е предварително.
+    confirmed: суми за записване без друго питане.
+    """
+    store, now, small = ui.store(), mm.of(date.today()), ui.is_phone()
+    names, overrides, agreements = store.properties(), store.overrides(), store.contracts()
+    version = st.session_state.setdefault(f"{name}_version", 0)
+    older = st.session_state.setdefault(f"{name}_older", 0)
+    known = {pair: ui.payments_of(*pair) for pair in pairs}
+    since = {pair: int(min([now, *months])[:4]) for pair, months in known.items()}
+    first = min(since.values()) - older
+    changes, told, wrong = {}, [], []
+
+    with st.container(gap=None, key=f"payments_{name}"):
+        if not small:
+            head = st.container(horizontal=True, key=f"payrow_{name}_head")
+            for text in ("", *MONTHS_SHORT, "Общо"):
+                head.html(f"<div class='b-r b-muted'>{text}</div>")
+        for service, prop in pairs:
+            if len(pairs) > 1:
+                color = theme.property_color(theme.tokens(), prop, [p for p in names if p != COMMON])
+                ui.html(f"<div class='b-flat'><span class='b-key' style='background:{color}'></span>"
+                        f"{escape(_pair_title(service, prop, pairs, names))}</div>")
+            saved = payments.entered(overrides, service, prop)
+            by_contract = {m: p.amount for m, p in ui.payments_of(service, prop, {}).items()}
+            end = contracts.runs_until(agreements, service, prop)
+            last = max([payments.last_month(agreements, service, prop, date.today()), *known[service, prop]])
+            for year in range(int(last[:4]), (first if older else since[service, prop]) - 1, -1):
+                row = st.container(horizontal=True, key=f"{'paysmall' if small else 'payrow'}_{service}_{prop}_{year}")
+                until = f"<small class='b-muted'>до {end:%d.%m}</small>" if end and end.year == year else ""
+                row.html(f"<div class='{'b-strong' if str(year) == now[:4] else ''}'>{year}</div>{until}")
+                done = ahead = None
+                for month, short in zip(mm.span(f"{year}-01", f"{year}-12"), MONTHS_SHORT):
+                    if month > last:
+                        break
+                    was = saved.get(month)
+                    full = f"{_pair_title(service, prop, pairs, names)}, {mm.label(month, full=True)}"
+                    text = row.text_input(
+                        short if small else full, value="" if was is None else num(was),
+                        placeholder=num(by_contract[month]) if month in by_contract else "",
+                        label_visibility="visible" if small else "collapsed", autocomplete="off",
+                        key=month_key(service, prop, month, version, was is not None)).strip()
+                    typed = parse_amount(text)
+                    if text and typed is None:
+                        wrong.append(text)
+                        typed = was
+                    elif typed != was:
+                        changes[(service, prop, month)] = typed
+                        told.append(f"{full}: {'празно' if was is None else num(was)} → "
+                                    f"{'по договора' if typed is None else num(typed)}")
+                    amount = by_contract.get(month) if typed is None else typed
+                    if amount is not None and (typed is not None or month <= now):
+                        done = (done or 0.0) + amount
+                    elif amount is not None:
+                        ahead = (ahead or 0.0) + amount
+                row.html(_year_total(done, ahead))
+        if st.button(f"Добави {first - 1}", icon=":material/add:", type="tertiary", key=f"{name}_add_year",
+                     help="Още една по-стара година, за да се впише платеното тогава"):
+            st.session_state[f"{name}_older"] += 1
+            st.rerun()
+
+    if confirmed and not wrong:
+        store_and_refresh(name, {**changes, **confirmed}, store.set_overrides,
+                          f"Записано: {eur(sum(confirmed.values()))}")
+    at_once = next(((where, typed, count) for where, typed in changes.items()
+                    if typed and (count := payments.months_at_once(typed, _tariff_in(*where)))), None)
+    asked = st.session_state.get(f"{name}_asked")
+    if at_once != (asked and asked[0]):
+        asked = st.session_state[f"{name}_asked"] = at_once and (at_once, time.monotonic())
+    if at_once:
+        _offer_split(name, *at_once, changes)
+    # Клик в „Запази“ направо от полето: въпросът се е появил заедно с клика и още не е видян
+    unseen = at_once and time.monotonic() - asked[1] < UNSEEN
+    save_bar(name, changes, told, wrong, store.set_overrides, _paid_total(pairs, payments.with_changes(overrides, changes)),
+             question="Виж дали сумата е само за един месец" if unseen else "")
+
+
+def _tariff_in(service: str, prop: str, month: str) -> dict | None:
+    tariffs = payments.tariffs_of(ui.store().recurring(), service, prop)
+    return tariff_for(tariffs, month)[0] if tariffs else None
+
+
+def _pair_title(service: str, prop: str, pairs: list[Subscription], names: dict[str, str]) -> str:
+    """„Люлин“, а когато в таблицата има повече от една услуга: „Входна такса, Люлин“."""
+    if prop == COMMON:
+        return SERVICES[service]
+    return names[prop] if len({s for s, _ in pairs}) == 1 and len(pairs) > 1 else f"{SERVICES[service]}, {names[prop]}"
+
+
+def _year_total(done: float | None, ahead: float | None) -> str:
+    """Платеното за годината; какво още предстои е отделно, за да е сборът на редовете колкото „общо до момента“."""
+    more = f"<small class='b-muted'>още {num(ahead)}</small>" if ahead else ""
+    paid = f"<b>{num(done)}</b>" if done is not None else ""
+    return f"<div class='b-r'>{paid}{'<br>' if paid and more else ''}{more}</div>"
+
+
+def _paid_total(pairs: list[Subscription], overrides: Mapping) -> str:
+    """„Общо до момента 240,00 €, още 40,00 € до края на договора“"""
+    every = [p for pair in pairs for p in ui.payments_of(*pair, overrides).values()]
+    done, ahead = sum(p.amount for p in every if p.paid), sum(p.amount for p in every if not p.paid)
+    rest = ""
+    if ahead and all(contracts.runs_until(ui.store().contracts(), *pair) for pair in pairs):
+        whose = "договора" if len(pairs) == 1 else "договорите"
+        rest = f", <span class='b-muted'>още {eur(ahead)} до края на {whose}</span>"
+    return f"<b>Общо до момента {eur(done)}</b>{rest}"
+
+
+def _offer_split(name: str, where: tuple[str, str, str], amount: float, usual: int, changes: Mapping) -> None:
+    """Платено наведнъж за няколко месеца: разделя се между тях, иначе се брои и тук, и по договора за всеки от тях."""
+    service, prop, month = where
+    with st.container(border=True, key=f"{name}_split"):
+        st.markdown(f"**{eur(amount)} за {mm.label(month, full=True)}** са повече от една месечна сума. За колко месеца си "
+                    "платил наведнъж?")
+        row = st.container(horizontal=True, vertical_alignment="center")
+        count = row.segmented_control("Месеци", payments.AT_ONCE, default=usual, required=True, label_visibility="collapsed",
+                                      key=f"{name}_split_{month}_{amount}")
+        parts = payments.split(amount, month, count)
+        if row.button(f"Раздели на {count} месеца", icon=":material/splitscreen:", key=f"{name}_split_go"):
+            spread = {(service, prop, m): part for m, part in parts.items()}
+            store_and_refresh(name, {**changes, **spread}, ui.store().set_overrides,
+                              f"Записано: {eur(amount)} за {mm.ranges(list(parts))}")
+        row.caption(f"По {eur(parts[month])} за {mm.ranges(list(parts))}. Ако е само за този месец, натисни „Запази“.")
+
+
 # ---------- таблици за писане ----------
 
-def _shown(value, empty: str = "празно") -> str:
+def _shown(value) -> str:
     if value is None or pd.isna(value):
-        return empty
+        return "празно"
     return num(value) if isinstance(value, float) else str(value)
 
 
-def _pending(before: pd.DataFrame, after: pd.DataFrame, cleared: str) -> str:
-    """Какво точно ще се запише: „Телефон, дек: 10,00 → 15,30“. Сгрешена цифра се вижда преди „Запази“."""
+def _pending(before: pd.DataFrame, after: pd.DataFrame) -> str:
+    """Какво точно ще се запише: „март 2026, Сума: 10,00 → 15,30“. Сгрешена цифра се вижда преди „Запази“."""
     if len(after) > len(before):
         return f"Незапазено: {ui.count(len(after) - len(before), 'нов ред', 'нови реда')}"
     if len(after) < len(before):
@@ -79,7 +254,7 @@ def _pending(before: pd.DataFrame, after: pd.DataFrame, cleared: str) -> str:
         for column in before.columns:
             old, new = was[column], now[column]
             if old != new and not (pd.isna(old) and pd.isna(new)):
-                changes.append(f"{_shown(was.iloc[0])}, {column}: {_shown(old)} → {_shown(new, cleared)}")
+                changes.append(f"{_shown(was.iloc[0])}, {column}: {_shown(old)} → {_shown(new)}")
     more = f" и още {len(changes) - 3}" if len(changes) > 3 else ""
     return f"Незапазено: {'; '.join(changes[:3])}{more}"
 
@@ -119,10 +294,10 @@ def as_numbers(edited: pd.DataFrame, like: pd.DataFrame) -> pd.DataFrame:
     return out
 
 
-def editor(frame: pd.DataFrame, name: str, columns: dict, save, cleared: str = "празно", total: str = "", **kwargs) -> None:
+def editor(frame: pd.DataFrame, name: str, columns: dict, save, **kwargs) -> None:
     """Таблица с бутони „Запази“ и „Откажи“. Нищо не се пише в базата, преди да е натиснат „Запази“.
 
-    Числовите колони се показват през money(). cleared: какво означава изтрита клетка. total: сборът под таблицата.
+    Числовите колони се показват през money().
     """
     version = st.session_state.setdefault(f"{name}_version", 0)
     text = as_text(frame)
@@ -130,8 +305,8 @@ def editor(frame: pd.DataFrame, name: str, columns: dict, save, cleared: str = "
     edited = as_numbers(st.data_editor(text, key=f"{name}_{version}", hide_index=True, column_config=columns, placeholder="",
                                        **kwargs), frame).reset_index(drop=True)
     changed = not edited.equals(before)
-    row = st.container(horizontal=True, vertical_alignment="center")
-    if row.button("Запази", key=f"{name}_save", type="primary", disabled=not changed):
+    row = st.container(horizontal=True, vertical_alignment="center", key=f"save_bar_{name}")
+    if row.button("Запази", key=f"{name}_save", type="primary") and changed:
         save(edited)
         st.session_state[f"{name}_version"] += 1
         st.toast("Запазено")
@@ -140,9 +315,7 @@ def editor(frame: pd.DataFrame, name: str, columns: dict, save, cleared: str = "
         st.session_state[f"{name}_version"] += 1
         st.rerun()
     if changed:
-        row.caption(_pending(before, edited, cleared))
-    elif total:
-        row.html(f"<div class='b-r b-strong'>{total}</div>", width="stretch")
+        row.caption(_pending(before, edited))
 
 
 def cell(value) -> float | None:
@@ -167,43 +340,43 @@ def _price_form(service: str | None, prop: str | None) -> None:
         prop = right.selectbox("За", list(names), format_func=names.get, index=None, placeholder="Избери")
         if service is None or prop is None:
             return
-    known = tariffs(service, prop)
-    price = _price_fields(known, f"{service}_{prop}")
+    known = payments.tariffs_of(store.recurring(), service, prop)
+    price, wrong = _price_fields(service, known, f"{service}_{prop}", this_month)
     since = st.selectbox("Цената важи от", list(choices), format_func=choices.get, key=f"since_{service}_{prop}",
                          index=list(choices).index(this_month))
     backfill = _backfill(known, f"{service}_{prop}")
-    if price["amount"] is None:
-        st.caption("Напиши сумата, например 12,50.")
-    else:
+    if price["amount"] is not None:
         st.markdown(_told(price))
         if changed := _is_new(known, price, since):
             st.caption(changed)
-    if st.button("Запази", type="primary", disabled=price["amount"] is None, key=f"set_{service}_{prop}"):
-        if _is_new(known, price, since):
-            store.set_tariff(service, prop, price["amount"], price["per"], since, None, backfill)
-        st.toast(f"Запазено: {ui.pair_name(prop, service, names)}")
-        st.rerun()
+    if st.button("Запази", type="primary", key=f"set_{service}_{prop}"):
+        if price["amount"] is None:
+            st.error(f"„{wrong}“ не е сума. Напиши я така: 12,50" if wrong else "Напиши сумата, например 12,50.")
+        else:
+            if _is_new(known, price, since):
+                store.set_tariff(service, prop, price["amount"], price["per"], since, price["speed_mbps"], backfill)
+            st.toast(f"Запазено: {ui.pair_name(prop, service, names)}")
+            st.rerun()
     if known:
         st.markdown("**Въведени цени**")
         _history(known)
 
 
-def tariffs(service: str, prop: str) -> list[dict]:
-    """Въведените цени, най-старата е първа."""
-    mine = [r for r in ui.store().recurring() if (r["service"], r["property"]) == (service, prop)]
-    return sorted(mine, key=lambda r: r["valid_from"])
-
-
-def _price_fields(known: list[dict], key: str) -> dict:
-    """Сума и за колко време е тя."""
-    now = tariff_for(known, mm.of(date.today()))[0] if known else {"amount": None, "per": "month", "speed_mbps": None}
+def _price_fields(service: str, known: list[dict], key: str, month: str) -> tuple[dict, str]:
+    """(сума и за колко време е тя, а за интернета и скоростта; написаното, ако не е сума). Попълнени са за месеца."""
+    now = tariff_for(known, month)[0] if known else {
+        "amount": None, "per": "year" if service == "internet" else "month", "speed_mbps": None}
     left, right = st.columns([1.2, 1], vertical_alignment="bottom")
-    amount = parse_amount(left.text_input("Сума, €", value="" if now["amount"] is None else num(now["amount"]),
-                                          key=f"price_{key}"))
+    text = left.text_input("Сума, €", value="" if now["amount"] is None else num(now["amount"]), autocomplete="off",
+                           key=f"price_{key}").strip()
+    amount = parse_amount(text)
     per = right.segmented_control("За колко време е сумата", list(PER), required=True, key=f"per_{key}",
                                   default=next(name for name, value in PER.items() if value == now["per"]),
                                   label_visibility="collapsed")
-    return {"amount": amount, "per": PER[per], "speed_mbps": now["speed_mbps"]}
+    speed = now["speed_mbps"]
+    if service == "internet":
+        speed = parse_amount(st.text_input("Скорост, Mbps", value=f"{speed:g}" if speed else "", key=f"speed_{key}")) or None
+    return {"amount": amount, "per": PER[per], "speed_mbps": speed}, text if amount is None else ""
 
 
 def _backfill(known: list[dict], key: str) -> bool:
@@ -242,107 +415,8 @@ def _history(known: list[dict]) -> None:
                      width="content")
             if row.button("", key=f"drop_{r['id']}", icon=":material/delete:", type="tertiary", help="Изтрий цената"):
                 ui.store().delete_tariff(r["id"])
+                st.toast(f"Изтрита: цената от {mm.label(r['valid_from'], full=True)}")
                 st.rerun()
-
-
-# ---------- интернет ----------
-
-def internet(prop: str) -> None:
-    """Всичко за интернета на един апартамент, направо в страницата. Нищо не се пише преди „Запази“."""
-    store, today = ui.store(), date.today()
-    this_month, choices, everyone = mm.of(today), month_names(), store.contracts()
-    known, contract = tariffs("internet", prop), contracts.current(everyone, "internet", prop, today)
-    now = tariff_for(known, this_month)[0] if known else {"speed_mbps": None, "valid_from": this_month}
-    key = f"internet_{prop}_{st.session_state.setdefault(f'internet_{prop}', 0)}"  # нов ключ след запис
-
-    price = _price_fields(known, key)
-    left, right = st.columns([1.2, 1])
-    speed = left.text_input("Скорост, Mbps", value=f"{now['speed_mbps']:g}" if now["speed_mbps"] else "", key=f"speed_{key}")
-    price["speed_mbps"] = parse_amount(speed) or None
-    since = right.selectbox("Цената важи от", list(choices), format_func=choices.get, key=f"since_{key}",
-                            index=list(choices).index(now["valid_from"]))
-    left, right = st.columns([1.2, 1])
-    with left:
-        operator = _operator(everyone, contract["operator"] if contract else "", f"operator_{key}")
-    expires = _date(right, "Договорът изтича на", contract["expires"] if contract else None, f"expires_{key}")
-    backfill = _backfill(known, key)
-
-    new_price = _is_new(known, price, since) if price["amount"] is not None else ""
-    new_contract = bool(operator) and (operator, expires) != (
-        (contract["operator"], contract["expires"]) if contract else (None, None))
-    if price["amount"] is not None:
-        st.markdown(_told(price))
-    if new_price:
-        st.caption(new_price)
-    if expires and not operator:
-        st.caption("Избери и оператора, за да се запази крайната дата.")
-    if st.button("Запази", type="primary", key=f"save_{key}", disabled=not new_price and not new_contract):
-        if new_price:
-            store.set_tariff("internet", prop, price["amount"], price["per"], since, price["speed_mbps"], backfill)
-        if new_contract:
-            store.save_contract("internet", prop, operator, contract and contract["signed"], expires,
-                                contract["note"] if contract else "", contract and contract["id"])
-        st.session_state[f"internet_{prop}"] += 1
-        st.toast(f"Запазено: {ui.pair_name(prop, 'internet', store.properties())}")
-        st.rerun()
-    if len(known) > 1:
-        st.markdown("**Цените през годините**")
-        _history(known)
-
-
-# ---------- един месец с друга сума ----------
-
-def months_with_other_amount(services: Collection[str], name: str) -> None:
-    """Постоянните разходи по месеци. В клетката се пише сума само за нея, изтритата връща редовната цена."""
-    store, today = ui.store(), date.today()
-    names, overrides = store.properties(), store.overrides()
-    groups = {pair: rows for pair, rows in group_recurring(store.recurring()).items() if pair[1] in services}
-    if not groups:
-        return
-    first_year = min(int(t["valid_from"][:4]) for rows in groups.values() for t in rows)
-    years = list(range(min(first_year, today.year), today.year + 2))
-    card = st.card("Месец с друга сума", caption="Ако за един месец си платил различно, напиши сумата в клетката. "
-                   "Изтрий я и се връща редовната цена.")
-    year = card.header_extras.segmented_control("Година", years, default=today.year, required=True, key=f"{name}_year",
-                                                label_visibility="collapsed")
-    order = list(services)
-    pairs = sorted(groups, key=lambda g: (order.index(g[1]), list(names).index(g[0])))
-    year_months, whole_year = mm.span(f"{year}-01", f"{year}-12"), f"Общо {year}"
-    regular, rows = {}, []
-    for prop, service in pairs:
-        title = recurring_name(tariff_for(groups[(prop, service)], year_months[-1])[0])
-        row, whole = {"Разход": title if prop == COMMON else f"{title}, {names[prop]}"}, 0.0
-        for month, short in zip(year_months, MONTHS_SHORT):
-            tariff, early = tariff_for(groups[(prop, service)], month)
-            exact = None if early else monthly_amount(tariff)
-            regular[(prop, service, month)] = base = None if early else round(exact, 2)
-            row[short] = overrides.get((service, prop, month), base)
-            whole += overrides.get((service, prop, month), exact) or 0.0  # 100 на година, а не 12 по 8,33
-        row[whole_year] = round(whole, 2)
-        rows.append(row)
-
-    def save(edited: pd.DataFrame) -> None:
-        changes = {}
-        for (prop, service), (_, row) in zip(pairs, edited.iterrows()):
-            for month, short in zip(year_months, MONTHS_SHORT):
-                value = cell(row[short])
-                changes[(service, prop, month)] = None if value == regular[(prop, service, month)] else value
-        store.set_overrides(changes)
-
-    frame = pd.DataFrame(rows)
-    frame[[*MONTHS_SHORT, whole_year]] = frame[[*MONTHS_SHORT, whole_year]].astype(float)
-    with card:
-        editor(frame, f"months_{name}_{year}", {
-            "Разход": st.column_config.TextColumn(disabled=True, pinned=True, width=222),
-            **{m: money(56) for m in MONTHS_SHORT},
-            whole_year: money(84, disabled=True),
-        }, save, cleared="редовната цена", total=f"Общо за {year}: {eur(sum(r[whole_year] for r in rows))}")
-        manual = [f"{ui.pair_name(p, s, names)} за {mm.label(m, full=True)}: {eur(v)}"
-                  + (f" вместо {eur(regular[(p, s, m)])}" if regular.get((p, s, m)) is not None else "")
-                  for (s, p, m), v in sorted(overrides.items(), key=lambda kv: kv[0][2])
-                  if m.startswith(str(year)) and (p, s) in groups]
-        if manual:
-            st.caption("Въведени на ръка: " + "; ".join(manual))
 
 
 # ---------- данъци ----------
@@ -364,7 +438,10 @@ def _tax_form(item: dict | None) -> None:
                                  key=f"tax_reference_{key}")
     amount = None if item else parse_amount(st.text_input(f"Данък за {year}, €", key=f"tax_amount_{key}"))
     row = st.container(horizontal=True)
-    if row.button("Запази", type="primary", disabled=not label, key=f"tax_save_{key}"):
+    pressed = row.button("Запази", type="primary", key=f"tax_save_{key}")
+    if pressed and not label:
+        st.error("Напиши за какво е данъкът.")
+    elif pressed:
         saved = store.save_tax_item(label, reference, prop, item and item["id"])
         if amount is not None:
             store.set_taxes({(saved, year): amount})
@@ -386,49 +463,93 @@ def edit_contract(service: str, prop: str, contract: dict | None = None) -> None
     st.dialog("Поправи договора" if contract else "Нов договор")(_contract_form)(service, prop, contract)
 
 
+TERMS = {"12": "12 месеца", "24": "24 месеца", "date": "друга дата", "open": "без срок"}
+
+
+def _term_of(contract: dict) -> str:
+    """Срокът, както се избира в прозореца."""
+    if contract["expires"] is None:
+        return "open"
+    exact = [n for n in ("12", "24")
+             if contract["signed"] and contracts.end_after(contract["signed"], int(n)) == contract["expires"]]
+    return exact[0] if exact else "date"
+
+
+def _next_start(last: dict | None, today: date) -> date | None:
+    """Новият договор започва в деня след края на досегашния, а ако е изтекъл отдавна: днес. Първият се пише от човек."""
+    if last is None:
+        return None
+    if last["expires"] and last["expires"] >= today - timedelta(days=contracts.REMIND_DAYS):
+        return last["expires"] + timedelta(days=1)
+    return today
+
+
 def _contract_form(service: str, prop: str, contract: dict | None) -> None:
     store, today = ui.store(), date.today()
-    everyone = store.contracts()
-    now = contracts.current(everyone, service, prop, today)
-    base = contract or now or {"operator": "", "note": ""}
-    key = f"{service}_{prop}_{contract['id'] if contract else 'new'}"
+    everyone, recurring = store.contracts(), store.recurring()
+    last = next(reversed(contracts.history(everyone, service, prop)), None)
+    base, key = contract or last, f"{service}_{prop}_{contract['id'] if contract else 'new'}"
 
-    operator = _operator(everyone, base["operator"], f"operator_{key}")
-    left, right = st.columns(2)
-    # Първият договор вече е подписан някога; следващият по подразбиране е от днес
-    signed = _date(left, "Подписан на", contract["signed"] if contract else today if now else None, f"signed_{key}")
-    expires = _date(right, "Изтича на", contract["expires"] if contract else None, f"expires_{key}")
-    if signed and not expires:
-        row = st.container(horizontal=True, vertical_alignment="center", gap="small")
-        row.caption("Срок от подписването:")
-        for months in (12, 24):
-            row.button(f"{months} месеца", key=f"term_{months}_{key}", on_click=st.session_state.update,
-                       args=[{f"expires_{key}": mm.later(signed, months)}])
+    operator = _operator(everyone, base["operator"] if base else "", f"operator_{key}")
+    signed = _date(st, "Начало на договора", contract["signed"] if contract else _next_start(last, today), f"signed_{key}")
+    usual = _term_of(base) if base else ""
+    if contract is None and usual not in ("12", "24"):  # новият е за колкото предишния, ако той е имал срок
+        usual = "12" if service == "internet" else "24"
+    term = st.segmented_control("Срок", list(TERMS), format_func=TERMS.get, default=usual, required=True, key=f"term_{key}")
+    expires = None
+    if term == "date":
+        expires = _date(st, "Край на договора", contract["expires"] if contract else None, f"expires_{key}")
+    elif term != "open" and signed:
+        expires = contracts.end_after(signed, int(term))
 
-    tariffs = [r for r in store.recurring() if (r["service"], r["property"]) == (service, prop)]
-    start = mm.of(signed or today)
-    price = old = None
-    if contract is None and start >= max((r["valid_from"] for r in tariffs), default=""):
-        old = monthly_amount(tariff_for(tariffs, start)[0]) if tariffs else None
-        price = parse_amount(st.text_input("Месечна такса, €", value="" if old is None else num(old), key=f"fee_{key}"))
+    tariffs = payments.tariffs_of(recurring, service, prop)
+    start = contracts.first_bill(signed or today)
+    price, wrong, new_price = None, "", False
+    if contract is None:
+        price, wrong = _price_fields(service, tariffs, key, start)
+        in_force = tariff_for(tariffs, start)[0] if tariffs else {}
+        new_price = price["amount"] is not None and any(price[k] != in_force.get(k) for k in price)
     note = st.text_input("План или бележка", value=contract["note"] if contract else "", placeholder="по желание",
                          key=f"note_{key}")
 
-    wrong = signed and expires and expires <= signed
-    if wrong:
-        st.error("Договорът изтича преди да е подписан. Провери датите.")
-    elif expires:
-        term = f"Срок {contracts.term(signed, expires)} месеца. " if signed else ""
-        st.markdown(f"{term}Изтича на {ui.long_day(expires)}, **{contracts.left(expires, today)}**.")
-    if price is not None and price != old:
-        st.caption(f"Новата такса важи от {mm.label(start, full=True)}. По-старите месеци не се променят.")
+    draft = {**(contract or {"id": max((c["id"] for c in everyone), default=0) + 1, "service": service, "property": prop}),
+             "signed": signed, "expires": expires}
+    until = payments.last_month([c for c in everyone if c is not contract] + [draft], service, prop, today)
+
+    problem = ("Избери оператора." if not operator else
+               "Избери кога започва договорът." if term in ("12", "24") and not signed else
+               "Избери крайната дата или „без срок“." if term == "date" and not expires else
+               "Договорът свършва, преди да е започнал. Провери датите." if signed and expires and expires <= signed else
+               f"„{wrong}“ не е сума. Напиши я така: 12,50" if wrong else "")
+    if signed or expires:
+        if expires and not (signed and expires <= signed):
+            st.markdown(f"Край: **{ui.long_day(expires)}**, {contracts.left(expires, today)}.")
+        st.caption(f"Месеците в „Колко платих“ ще стигат до {mm.label(until, full=True)}." + (
+            f" Новата цена, {eur(monthly_amount(price))} на месец, е от {mm.label(start, full=True)}." if new_price else ""))
     row = st.container(horizontal=True)
-    if row.button("Запази", type="primary", disabled=not operator or bool(wrong), key=f"save_{key}"):
+    pressed = row.button("Запази", type="primary", key=f"save_{key}")
+    if contract:
+        _delete_contract(row, contract, tariffs, key)
+    if pressed and problem:
+        st.error(problem)
+    elif pressed:
         store.save_contract(service, prop, operator, signed, expires, note, contract and contract["id"])
-        if price is not None and price != old:
-            store.set_tariff(service, prop, price, "month", start)
-        st.toast(f"Запазено: договор с {operator}")
+        if new_price:
+            store.set_tariff(service, prop, price["amount"], price["per"], start, price["speed_mbps"])
+        st.toast(f"Запазено: договор с {operator}. „Колко платих“ стига до {mm.label(until, full=True)}.", duration="long")
         st.rerun()
-    if contract and row.button("Изтрий договора", type="tertiary", icon=":material/delete:", key=f"drop_{key}"):
-        store.delete_contract(contract["id"])
-        st.rerun()
+
+
+def _delete_contract(row, contract: dict, tariffs: list[dict], key: str) -> None:
+    """Цената, въведена заедно с договора, иначе би останала да важи и без него."""
+    start = contracts.first_bill(contract["signed"]) if contract["signed"] else ""
+    with_it = next((r for r in tariffs[1:] if r["valid_from"] == start), None)
+    with row.popover("Изтрий", icon=":material/delete:", type="tertiary"):
+        st.write("Въведените плащания остават.")
+        also = with_it is not None and st.checkbox(
+            f"Изтрий и цената от {mm.label(start, full=True)}, {eur(monthly_amount(with_it))} на месец", value=True,
+            key=f"drop_price_{key}")
+        if st.button("Изтрий договора", type="primary", key=f"drop_{key}"):
+            ui.store().delete_contract(contract["id"], with_it["id"] if also else None)
+            st.toast(f"Изтрит: договор с {contract['operator']}")
+            st.rerun()

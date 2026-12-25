@@ -83,7 +83,7 @@ tiles += [
     ("Общо за периода", eur(rows["amount"].sum(), 0), f"{mm.label(months[0])} – {mm.label(months[-1])}"),
     ("Средно на месец", eur(average, 0), basis),
 ]
-ahead = insights.next_year(book, store.recurring(), store.taxes(), prop)
+ahead = insights.next_year(book, store.recurring(), store.taxes(), prop, store.overrides())
 last_12 = months == mm.span(mm.add(book.months[-1], -11), book.months[-1])
 if ahead and last_12 and abs(ahead / rows["amount"].sum() - 1) > 0.02:
     whole = f", с {' и '.join(new)} за цялата година" if prop is None and months[0] < joined else ""

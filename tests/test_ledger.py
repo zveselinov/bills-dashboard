@@ -235,6 +235,18 @@ def test_next_year_uses_the_prices_already_known(two_flats):
     assert insights.next_year(book, prices, taxes, "common") == pytest.approx(10 + 11 * 12)
 
 
+def test_next_year_takes_the_amounts_entered_in_advance(two_flats):
+    """Телефонът за януари вече е въведен: 25 вместо 10. Въведеното за друг апартамент или за минал месец не го пипа."""
+    prices = [plan("phone", "common", 10.0), plan("internet", "lyulin", 5.0)]
+    plain = insights.next_year(ledger.build(two_flats, today=TODAY), [], [])
+    entered = {("phone", "common", "2027-01"): 25.0, ("phone", "common", "2026-08"): 99.0,
+               ("internet", "lyulin", "2027-02"): 0.0}
+    book = ledger.build(two_flats, prices, entered, today=TODAY)
+    assert insights.next_year(book, prices, [], overrides=entered) == pytest.approx(plain + 11 * 10 + 25 + 11 * 5)
+    assert insights.next_year(book, prices, [], "lyulin", entered) == pytest.approx(
+        insights.next_year(book, [], [], "lyulin") + 11 * 5)
+
+
 def test_next_year_is_silent_when_heating_covers_only_the_winter(store, load):
     for m in ("2026-10", "2026-11"):
         start, end = mm.bounds(m)

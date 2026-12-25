@@ -13,6 +13,7 @@ from datetime import date, datetime
 from pathlib import Path
 
 from .config import BGN_PER_EUR, COMMON, DB_PATH, DEFAULT_PROPERTIES
+from .contracts import first_bill
 from .pdf import Bill
 
 SCHEMA = """
@@ -294,20 +295,25 @@ class Store:
 
     @staticmethod
     def _prices_follow_contracts(db: sqlite3.Connection) -> None:
-        """Цена, отбелязана като „плащах толкова и преди това“, важи от подписването на договора, по който е.
+        """Цена, отбелязана като „плащах толкова и преди това“, важи от първата сметка по договора, по който е.
 
         Иначе месеците между подписването и въвеждането ѝ минават за предположение и платеното над договора не се вижда.
         """
-        for r in db.execute(
-                "SELECT r.id, MAX(c.signed) AS signed FROM recurring r JOIN contracts c USING (service, property) "
-                "WHERE r.backfill = 1 AND substr(c.signed, 1, 7) <= r.valid_from AND NOT EXISTS (SELECT 1 FROM recurring e "
-                "WHERE e.service = r.service AND e.property = r.property AND e.valid_from < r.valid_from) "
-                "GROUP BY r.id HAVING substr(MAX(c.signed), 1, 7) < r.valid_from").fetchall():
-            db.execute("UPDATE recurring SET valid_from = ? WHERE id = ?", (r["signed"][:7], r["id"]))
+        firsts = db.execute("SELECT * FROM recurring r WHERE backfill = 1 AND NOT EXISTS (SELECT 1 FROM recurring e WHERE "
+                            "e.service = r.service AND e.property = r.property AND e.valid_from < r.valid_from)").fetchall()
+        for r in firsts:
+            signed = [first_bill(date.fromisoformat(c["signed"])) for c in db.execute(
+                "SELECT signed FROM contracts WHERE service = ? AND property = ? AND signed IS NOT NULL",
+                (r["service"], r["property"]))]
+            if (start := max((m for m in signed if m <= r["valid_from"]), default=r["valid_from"])) < r["valid_from"]:
+                db.execute("UPDATE recurring SET valid_from = ? WHERE id = ?", (start, r["id"]))
 
     def save_contract(self, service: str, prop: str, operator: str, signed: date | None = None,
                       expires: date | None = None, note: str = "", contract_id: int | None = None) -> None:
-        """Без contract_id добавя нов договор, иначе поправя съществуващия."""
+        """Без contract_id добавя нов договор, иначе поправя съществуващия.
+
+        Поправеното начало мести и цената, въведена с договора: иначе тя остава от грешния месец.
+        """
         values = (service, prop, operator.strip(), signed and signed.isoformat(), expires and expires.isoformat(),
                   note.strip())
         with self._db() as db:
@@ -315,13 +321,24 @@ class Store:
                 db.execute("INSERT INTO contracts (service, property, operator, signed, expires, note) "
                            "VALUES (?, ?, ?, ?, ?, ?)", values)
             else:
+                was = db.execute("SELECT signed FROM contracts WHERE id = ?", (contract_id,)).fetchone()["signed"]
                 db.execute("UPDATE contracts SET service = ?, property = ?, operator = ?, signed = ?, expires = ?, "
                            "note = ? WHERE id = ?", (*values, contract_id))
+                if was and signed:
+                    old, new = first_bill(date.fromisoformat(was)), first_bill(signed)
+                    taken = db.execute("SELECT 1 FROM recurring WHERE service = ? AND property = ? AND valid_from = ?",
+                                       (service, prop, new)).fetchone()
+                    if not taken:
+                        db.execute("UPDATE recurring SET valid_from = ? WHERE service = ? AND property = ? "
+                                   "AND valid_from = ?", (new, service, prop, old))
             self._prices_follow_contracts(db)
 
-    def delete_contract(self, contract_id: int) -> None:
+    def delete_contract(self, contract_id: int, tariff_id: int | None = None) -> None:
+        """tariff_id: цената, въведена заедно с него. Без договора тя би останала да важи."""
         with self._db() as db:
             db.execute("DELETE FROM contracts WHERE id = ?", (contract_id,))
+            if tariff_id is not None:
+                db.execute("DELETE FROM recurring WHERE id = ?", (tariff_id,))
 
     # ---------- постоянни разходи ----------
 

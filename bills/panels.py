@@ -1,4 +1,4 @@
-"""Панели за повече от една страница: липсващи фактури, договори, телефонът за месеца, един месец отблизо."""
+"""Панели за повече от една страница: липсващи фактури, договорът с оператор, телефонът за месеца, един месец отблизо."""
 from __future__ import annotations
 
 from datetime import date
@@ -6,14 +6,15 @@ from html import escape
 
 import streamlit as st
 
-from . import contracts, gaps, insights, library, phone, theme, ui, usage
+from . import contracts, forms, gaps, insights, library, payments, theme, ui, usage
 from . import months as mm
 from .config import COMMON, DOC_TYPES, PROVIDERS, SERVICES
-from .ledger import Ledger
+from .ledger import Ledger, monthly_amount, tariff_for
 from .pdf import ANNUAL, INVOICE
 from .ui import eur, num
 
-PAGE_OF = {"phone": "Телефон", "internet": "Интернет", "tax": "Данъци"}  # разходите със свой таб
+PAGE_OF = {"phone": ("Телефон", "views/phone.py"), "internet": ("Интернет", "views/internet.py"),
+           "tax": ("Данъци", "views/taxes.py")}  # разходите със свой таб
 SOURCE = {"fixed": "редовна цена", "manual": "въведено на ръка", "excel": "от стария Excel",
           "assumed": "по първата известна цена"}
 
@@ -35,7 +36,10 @@ def missing_rows(items: list[gaps.Gap], where: str, limit: int = 6) -> None:
             text = st.text_input("Сума с ДДС, €" if len(run) == 1 else f"Общо за {len(run)} месеца, с ДДС, €",
                                  value=num(sum(x.amount for x in run)) if known else "", key=f"amount_{key}")
             amount = ui.parse_amount(text)
-            if st.button("Запази", type="primary", disabled=not amount, key=f"save_{key}"):
+            pressed = st.button("Запази", type="primary", key=f"save_{key}")
+            if pressed and not amount:
+                st.error("Напиши сумата, например 12,50.")
+            elif pressed:
                 _fill(run, amount)
                 st.toast(f"Записано: {eur(amount)}")
                 st.rerun()
@@ -127,10 +131,10 @@ def contract_warnings(today: date) -> None:
     for c in contracts.ending(everyone, today):
         if contracts.is_urgent(everyone, c, today):
             tense = "изтече" if c["expires"] < today else "изтича"
-            page = PAGE_OF.get(c["service"], "Постоянни разходи")
-            st.warning(f"**{contract_name(c, names)}**: договорът {tense} на {ui.long_day(c['expires'])} "
-                       f"({contracts.left(c['expires'], today)}). Новият се въвежда в „{page}“.",
-                       icon=":material/event_busy:")
+            row = st.container(horizontal=True, vertical_alignment="center", gap="small")
+            row.warning(f"**{contract_name(c, names)}**: договорът {tense} на {ui.long_day(c['expires'])} "
+                        f"({contracts.left(c['expires'], today)}).", icon=":material/event_busy:", width="stretch")
+            row.page_link(PAGE_OF[c["service"]][1], label="Въведи новия", icon=":material/arrow_forward:")
 
 
 def contract_lines(today: date, prop: str | None = None) -> None:
@@ -147,19 +151,109 @@ def contract_lines(today: date, prop: str | None = None) -> None:
         ui.html(ui.table(["Договор", "Изтича"], rows))
 
 
+def contract_card(card, service: str, prop: str, today: date) -> None:
+    """С кого е договорът, докога е и колко струва, с всичко, което може да се направи с него."""
+    everyone, tariffs = ui.store().contracts(), payments.tariffs_of(ui.store().recurring(), service, prop)
+    contract = contracts.current(everyone, service, prop, today)
+    after = contracts.following(everyone, contract) if contract else None
+    urgent = contract is not None and contracts.is_urgent(everyone, contract, today)
+    ends = contract["expires"] if contract else None
+    price = tariff_for(tariffs, mm.of(today))[0] if tariffs else None
+    key = f"{service}_{prop}"
+    facts = []
+    if contract:
+        term = f"за {contracts.term(contract['signed'], ends)} месеца" if contract["signed"] and ends else ""
+        facts += [("Оператор", contract["operator"], term),
+                  ("Изтича", ui.day(ends), contracts.left(ends, today)) if ends else ("Изтича", "без срок", "")]
+    if price and price["per"] == "year":
+        facts.append(("Цена", eur(price["amount"]), f"на година, {eur(monthly_amount(price))} на месец"))
+    elif price:
+        facts.append(("Цена", eur(price["amount"]), "на месец"))
+    if price and price["speed_mbps"]:
+        facts.append(("Скорост", f"{price['speed_mbps']:g} Mbps",
+                      f"{eur(12 * monthly_amount(price) / price['speed_mbps'])} на година за 1 Mbps"))
+    with card:
+        if facts:
+            ui.html(ui.stats(facts, even=len(facts) == 4))
+        if contract is None:
+            st.write("С кого е договорът и докога? С него месеците в „Колко платих“ стигат до края му, а таблото напомня "
+                     "два месеца по-рано.")
+        elif contract["signed"] and ends:
+            ui.html(_term_bar(contract, today, urgent))
+        if contract and contract["note"]:
+            ui.html(f"<p class='b-muted' style='margin:0'>{escape(contract['note'])}</p>")
+        if after:
+            then = payments.usual(tariffs, service, prop, contracts.first_bill(after["signed"]))
+            st.write(f"След него: **{after['operator']}** от {ui.day(after['signed'])}"
+                     + (f" до {ui.day(after['expires'])}" if after["expires"] else "")
+                     + (f", {eur(then)} на месец." if then is not None else "."))
+        elif urgent and ends < today:
+            st.warning("Договорът е изтекъл. Подновен или сменен се въвежда с „Нов договор“. Ако е станал безсрочен, "
+                       "избери „без срок“ в „Поправи“.", icon=":material/event_busy:")
+        elif urgent:
+            st.warning("Подновяваш го или сменяш оператора? Въведи новия с „Нов договор“. Месеците му се добавят в „Колко "
+                       "платих“, а този остава в историята.", icon=":material/event_busy:")
+        row = st.container(horizontal=True, gap="small")
+        if row.button("Нов договор" if contract else "Въведи договора", icon=":material/add:", key=f"contract_new_{key}",
+                      type="secondary" if contract and not (urgent and not after) else "primary"):
+            forms.edit_contract(service, prop)
+        if contract and row.button("Поправи", icon=":material/edit:", help="Оператор, дати, бележка",
+                                   key=f"contract_fix_{key}"):
+            forms.edit_contract(service, prop, contract)
+        if row.button("Цена", icon=":material/euro:", help="Нова цена от избран месец", key=f"contract_price_{key}"):
+            forms.change_price(service, prop)
+        if ends:
+            title = f"Изтича договорът: {contract_name(contract, ui.store().properties())}"
+            row.download_button("В календара", contracts.calendar(contract, title), key=f"contract_ics_{key}",
+                                file_name=f"{service}-{ends.isoformat()}.ics", mime="text/calendar", icon=":material/event:",
+                                on_click="ignore", help="Събитие с напомняне 30 и 7 дни по-рано, за Outlook, Google "
+                                                        "или телефона")
+
+
+def _term_bar(c: dict, today: date, urgent: bool) -> str:
+    """Колко от срока е минал: лента с двете дати под нея."""
+    gone = min(max((today - c["signed"]).days / (c["expires"] - c["signed"]).days, 0), 1)
+    return (f'<div class="b-term{" soon" if urgent else ""}"><div><u style="width:{gone:.1%}"></u></div>'
+            f"<p><span>от {ui.day(c['signed'])}</span><span>до {ui.day(c['expires'])}</span></p></div>")
+
+
+def contract_history(service: str, today: date) -> None:
+    """Всички договори за услугата, когато за някой апартамент са повече от един."""
+    everyone, names = ui.store().contracts(), ui.store().properties()
+    mine = {p: contracts.history(everyone, service, p) for p in names}
+    if max(map(len, mine.values())) < 2:
+        return
+    with st.card("Всички договори"), st.container(gap=None):
+        for prop, listed in mine.items():
+            now = contracts.current(everyone, service, prop, today)
+            for c in reversed(listed):
+                row = ui.line(f"contract_{c['id']}")
+                state = "сегашният" if c == now else "предстои" if c["signed"] and c["signed"] > today else ""
+                about = ", ".join(escape(x) for x in (names[prop] if prop != COMMON else "", c["note"]) if x)
+                row.html(f"<b>{escape(c['operator'])}</b> <span class='b-muted'>{state}</span><br>"
+                         f"<small class='b-muted'>{about}</small>", width="stretch")
+                row.html(f"<div class='b-r'>{ui.day(c['signed']) if c['signed'] else '?'} – "
+                         f"{ui.day(c['expires']) if c['expires'] else 'без срок'}</div>", width="content")
+                if row.button("", key=f"contract_edit_{c['id']}", icon=":material/edit:", type="tertiary", help="Поправи"):
+                    forms.edit_contract(service, prop, c)
+
+
 def phone_line(today: date) -> None:
     """„Телефон за декември: Впиши“. Показва се, докато месецът не е въведен."""
-    month = phone.awaited(ui.store().overrides(), today)
-    usual = phone.usual(ui.store().recurring(), month) if month else None
-    if month is None or usual is None:  # без цена за телефон редът само би пречел
+    month = payments.awaited(ui.store().overrides(), today)
+    usual = payments.usual(ui.store().recurring(), *payments.PHONE, month) if month else None
+    if not usual:  # без цена за телефон редът само би пречел
         return
     row = ui.line("phone")
     row.html(f"Телефон за {mm.label(month, full=True)}<br>"
              f"<small class='b-muted'>още не е въведен, по договор е {eur(usual)}</small>", width="stretch")
     with row.popover("Впиши", help="Впиши колко си платил"):
         amount = ui.parse_amount(st.text_input("Платено, €", value=num(usual), key=f"phone_amount_{month}"))
-        if st.button("Запази", type="primary", disabled=amount is None, key=f"phone_save_{month}"):
-            ui.store().set_overrides({(*phone.PHONE, month): amount})
+        pressed = st.button("Запази", type="primary", key=f"phone_save_{month}")
+        if pressed and amount is None:
+            st.error("Напиши сумата, например 12,50.")
+        elif pressed:
+            ui.store().set_overrides({(*payments.PHONE, month): amount})
             st.toast(f"Записано: телефон за {mm.label(month, full=True)}, {eur(amount)}")
             st.rerun()
 

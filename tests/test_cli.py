@@ -31,13 +31,16 @@ def test_scan_status_export_rescan(run, tmp_path):
 
     db = Store()
     db.save_contract("phone", "common", "Yettel", date(2025, 2, 11), date(2099, 2, 11))
-    db.set_overrides({("phone", "common", "2026-12"): 15.3})
+    db.set_overrides({("phone", "common", "2024-12"): 0.0, ("phone", "common", "2026-12"): 15.3,
+                      ("internet", "lyulin", "2026-12"): 6.2})
     code, out = run("status")
     assert code == 0 and "ноември 2026" in out and "ДОГОВОР: Телефон, Yettel, до 11.02.2099" in out
 
     code, out = run("export", tmp_path / "всичко.xlsx")
     sheets = pd.read_excel(tmp_path / "всичко.xlsx", sheet_name=None)
-    assert sheets["Телефон"].to_dict("records")[0]["Платено, €"] == 15.3 and len(sheets["Договори"]) == 1
+    told = [(r["Услуга"], r["Апартамент"], r["Месец"], r["Платено, €"]) for r in sheets["Платено"].to_dict("records")]
+    assert told == [("Телефон", "Общи", "2026-12", 15.3), ("Интернет", "Люлин", "2026-12", 6.2)]  # без нулата преди договора
+    assert sheets["Платено"]["Оператор"][0] == "Yettel" and len(sheets["Договори"]) == 1
     assert run("rescan")[0] == 0
 
 
