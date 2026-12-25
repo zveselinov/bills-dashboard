@@ -17,7 +17,7 @@ if not book.covered:
     ui.stop()
 
 names = ui.store().properties()
-prop, months, _ = ui.filters(book)
+prop, period = ui.filters(book)
 chosen = [p for p in names if prop in (None, p) and any((p, s) in book.covered for s in METERED)]
 if not chosen:
     st.info(f"За „{names[prop]}“ няма фактури с потребление. Избери апартамент или „Всички“.")
@@ -45,17 +45,27 @@ class Flat:
         return out
 
 
-def frame(columns: dict[str, Series]) -> pd.DataFrame:
+windows: dict[str, list[str]] = {}  # услуга -> месеците ѝ, виж window()
+
+
+def window(service: str, flats: list[Flat]) -> list[str]:
+    """„12 месеца“ са последните дванайсет с данни за самата услуга: токът за месеца идва две седмици след водата."""
+    last = max((max(f.whole) for f in flats if f.whole), default="")
+    windows[service] = period.ending(last) if last in period.months else period.months
+    return windows[service]
+
+
+def frame(columns: dict[str, Series], months: list[str]) -> pd.DataFrame:
     df = pd.DataFrame({name: {m: values.get(m) for m in months} for name, values in columns.items()})
     df.index = pd.Index([mm.label(m) for m in months], name="Месец")
     return df
 
 
-def within(values: Series) -> Series:
+def within(values: Series, months: list[str]) -> Series:
     return {m: v for m, v in values.items() if m in months}
 
 
-def paid(service: str, p: str) -> Series:
+def paid(service: str, p: str, months: list[str]) -> Series:
     """месец -> € за услугата, както в таблото."""
     rows = book.select(p, months)
     return rows[rows["service"] == service].groupby("month")["amount"].sum().to_dict()
@@ -67,16 +77,16 @@ def without_invoice(service: str, p: str) -> Series:
 
 # ---------- еднакво за тока, водата и парното ----------
 
-def tiles(service: str, flat: Flat) -> str:
+def tiles(service: str, flat: Flat, months: list[str]) -> str:
     """Средно на месец, последният месец и общо: количество и пари."""
-    unit, whole, cost = UNITS[service], flat.whole, paid(service, flat.prop)
-    mine = within(whole)
+    unit, whole, cost = UNITS[service], flat.whole, paid(service, flat.prop, months)
+    mine = within(whole, months)
     last, before = max(mine), [whole.get(mm.add(m, -12)) for m in mine]
     latest = (mm.label(last, full=True).capitalize(), ui.measure(mine[last], unit),
               eur(cost[last]) if last in cost else "фактурата липсва")
     if len(mine) == 1 or not cost:
         return ui.stats([latest])
-    ago = "лани" if last == book.months[-1] else "година по-рано"
+    ago = "лани" if last == max(whole) else "година по-рано"
     was = "" if None in before else f", {ago} {ui.measure(sum(before) / len(before), unit)}"
     without = ", без липсващата фактура" if len(cost) < len(mine) else ""
     return ui.stats([
@@ -87,24 +97,25 @@ def tiles(service: str, flat: Flat) -> str:
 
 def show(service: str, flats: list[Flat]) -> list[Flat]:
     """По една карта за апартамент: числата, графиката и последната фактура. Сам апартамент е на цяла ширина."""
-    flats = [f for f in flats if within(f.whole)]
+    months = window(service, flats)
+    flats = [f for f in flats if within(f.whole, months)]
     if not flats:
         return []
-    single, unit, roomy = len(flats) == 1, UNITS[service], any(len(f.parts) > 1 for f in flats)
+    single, roomy = len(flats) == 1, any(len(f.parts) > 1 for f in flats)
     title = ui.pair_name(flats[0].prop, service, names) if single else ui.service_name(service)
     ui.html(f'<h2 style="margin:1.2rem 0 0;font-size:1.3rem">{ui.key(t, service)}{title}</h2>')
-    top = max(v for f in flats for v in within(f.whole).values())
+    top = max(v for f in flats for v in within(f.whole, months).values())
     for start in range(0, len(flats), 2):
         pair = flats[start:start + 2]
         for column, flat in zip([st.container()] if single else st.columns(2, gap="medium"), pair):
             with column:
-                card(service, flat, "По месеци" if single else names[flat.prop], unit, top, single, roomy)
+                card(service, flat, "По месеци" if single else names[flat.prop], months, top, single, roomy)
     return flats
 
 
-def card(service: str, flat: Flat, title: str, unit: str, top: float, wide: bool, roomy: bool) -> None:
-    cost, whole = paid(service, flat.prop), flat.whole
-    parts = [(name, within(values), color) for name, values, color in flat.parts]
+def card(service: str, flat: Flat, title: str, months: list[str], top: float, wide: bool, roomy: bool) -> None:
+    unit, cost, whole = UNITS[service], paid(service, flat.prop, months), flat.whole
+    parts = [(name, within(values, months), color) for name, values, color in flat.parts]
 
     def told(m: str) -> str:
         lines = [f"<b>{ui.measure(whole[m], unit)}</b>  общо"] if len(parts) > 1 else []
@@ -118,7 +129,7 @@ def card(service: str, flat: Flat, title: str, unit: str, top: float, wide: bool
 
     columns = {f"{name}, {unit}": (values, ui.PLACES[unit]) for name, values, _ in parts}
     if len(parts) > 1:
-        columns[f"Общо, {unit}"] = within(whole), ui.PLACES[unit]
+        columns[f"Общо, {unit}"] = within(whole, months), ui.PLACES[unit]
     columns |= {"Сума, €": (cost, 2)} | flat.more
     fig = charts.bars(t, months, parts, unit, ui.PLACES[unit], ghosts=flat.missing, told=told, y_max=top, roomy=roomy,
                       height=290 if wide else 260, label=short)
@@ -132,8 +143,9 @@ def card(service: str, flat: Flat, title: str, unit: str, top: float, wide: bool
             st.caption(f"След изравняването за {mm.ranges(mine)} в сметките влизат {eur(booked)}.")
 
     ui.chart_card(
-        f"{title}, {unit}", fig, frame({name: values for name, (values, _) in columns.items()}),
-        f"{service}_{flat.prop}", digits={name: places for name, (_, places) in columns.items()}, lead=tiles(service, flat),
+        f"{title}, {unit}", fig, frame({name: values for name, (values, _) in columns.items()}, months),
+        f"{service}_{flat.prop}", digits={name: places for name, (_, places) in columns.items()},
+        lead=tiles(service, flat, months),
         aside=invoice if bill else None, wide=wide, alt=f"{ui.pair_name(flat.prop, service, names)}: {unit} по месеци")
 
 
@@ -164,19 +176,19 @@ def heating(p: str) -> Flat:
     heat = usage.heating(docs, p)
     weather = {h.month: h for h in insights.heating_months(docs, p)}
     parts = [("Отопление", heat.heating, t.heating), ("Топла вода", heat.hot_water, t.hot_water)]
-    if within(heat.undivided):
+    if within(heat.undivided, period.months):
         parts.append(("Без разбивка", heat.undivided, t.fixed))
     return Flat(p, parts, more={
         "Навън, °C": ({m: h.temp_c for m, h in weather.items()}, 1),
         "Денградуси": ({m: h.degree_days for m, h in weather.items()}, 0)} if weather else {})
 
 
-def heating_details(p: str) -> None:
+def heating_details(p: str, months: list[str]) -> None:
     """За какво са парите, колко струва топлата вода и дали отоплението е повече заради студа."""
     heat = usage.heating(docs, p)
     cost = [("Отопление", heat.heating_cost, t.heating), ("Топла вода", heat.hot_water_cost, t.hot_water),
             ("Без разбивка", heat.undivided_cost, t.fixed), ("Дялово разпр.", heat.fees, t.fixed)]
-    sums = [(name, sum(within(values).values()), color) for name, values, color in cost]
+    sums = [(name, sum(within(values, months).values()), color) for name, values, color in cost]
     left, middle, right = st.columns(3, gap="medium")
     with left.card("За какво са парите за парно"):
         ui.html(ui.bars([row for row in sums if row[1] >= 0.01]))
@@ -205,7 +217,7 @@ def weather_text(now: insights.HeatingMonth, before: insights.HeatingMonth | Non
             f"**{num(times, 1)} пъти** {'повече' if times >= 1 else 'спрямо тогава'}.")
 
 
-def reconciled(p: str) -> None:
+def reconciled(p: str, months: list[str]) -> None:
     heat = usage.heating(docs, p)
     fixed_months = sorted(m for m in heat.reconciled if m in months)
     if not fixed_months:
@@ -216,7 +228,7 @@ def reconciled(p: str) -> None:
         "Прогнозно срещу реално парно, €", charts.bars(
             t, months, [("След изравняване", actual, t.heating)], "€", 2, height=280,
             line=("По прогнозни фактури", invoiced)),
-        frame({"По прогнозни фактури, €": invoiced, "След изравняване, €": actual}), "heat_reconciled",
+        frame({"По прогнозни фактури, €": invoiced, "След изравняване, €": actual}, months), "heat_reconciled",
         caption=f"Фактурирани {eur(sum(invoiced.values()))}, реално {eur(sum(actual.values()))}. "
                 "В сметките влиза реалното.")
 
@@ -229,22 +241,22 @@ PARTS = {DAY: "дневна", NIGHT: "нощна", "": ""}
 
 def price_card(service: str, title: str, digits: int, prices: dict[str, Series]) -> None:
     """Цената и колко се е променила за година. Токът е по тарифи: средната цена мърда и без поскъпване."""
-    changes = []
+    changes, months = [], windows[service]
     for part, values in prices.items():
-        month = max(within(values))
+        month = max(within(values, months))
         if before := values.get(mm.add(month, -12)):
             changes.append(f"{percent(values[month], before, 1)} {PARTS[part]}".strip())
     shades = {NIGHT: t.electricity_night}
-    series = [(PARTS[part].capitalize() or "Цена", within(values), shades.get(part, theme.service_color(t, service)))
+    series = [(PARTS[part].capitalize() or "Цена", within(values, months), shades.get(part, theme.service_color(t, service)))
               for part, values in prices.items()]
     ui.chart_card(title, charts.lines(t, months, series, title.split(", ")[1], digits, steps=True, height=260),
-                  frame({name: values for name, values, _ in series}), f"price_{service}", digits=digits,
+                  frame({name: values for name, values, _ in series}, months), f"price_{service}", digits=digits,
                   caption=f"{', '.join(changes)} за година" if changes else None)
 
 
 def all_prices() -> None:
-    found = {service: {part: v for part, v in usage.price_months(docs, service, chosen).items() if within(v)}
-             for service, *_ in PRICES}
+    found = {service: {part: values for part, values in usage.price_months(docs, service, chosen).items()
+                       if within(values, windows[service])} for service, *_ in PRICES}
     cards = [row for row in PRICES if found[row[0]]]
     if not cards:
         return
@@ -261,6 +273,6 @@ if not any([show("electricity", [electricity(p) for p in chosen]), show("water",
             heated := show("heating", [heating(p) for p in chosen])]):
     st.info("Няма потребление за избрания период.")
 if len(heated) == 1:
-    heating_details(heated[0].prop)
-    reconciled(heated[0].prop)
+    heating_details(heated[0].prop, windows["heating"])
+    reconciled(heated[0].prop, windows["heating"])
 all_prices()

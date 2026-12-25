@@ -4,16 +4,23 @@ from __future__ import annotations
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, timedelta
 from math import isnan
 from typing import NamedTuple
 
-import pandas as pd
-
 from . import contracts, usage
 from . import months as mm
-from .config import PROVIDERS, RECURRING, SERVICES
-from .ledger import ACTIVE_MONTHS, Ledger, group_recurring, monthly_amount, price_in, tariff_for, tax_amount
+from .config import COMMON, PROVIDERS, RECURRING, SERVICES
+from .ledger import (
+    ACTIVE_MONTHS,
+    Ledger,
+    group_recurring,
+    monthly_amount,
+    price_in,
+    tariff_for,
+    tax_amount,
+    tax_year,
+)
 from .store import to_eur
 
 
@@ -126,15 +133,20 @@ def heating_split(docs: list[dict], change: Change) -> tuple[float, float] | Non
     return more(heat.hot_water_cost), more(heat.heating_cost)
 
 
-def upcoming(docs: list[dict], today: date, prop: str | None = None) -> list[dict]:
-    """Фактури, чийто срок още не е минал и не са отбелязани като платени.
+REMEMBERED = timedelta(days=30)  # толкова време неплатена фактура с минал срок остава в списъка
 
+
+def upcoming(docs: list[dict], today: date, prop: str | None = None) -> list[dict]:
+    """Фактурите за плащане: неотбелязаните като платени, първо тази с най-близък срок.
+
+    Тези с минал срок остават, ако срокът им е след първото отбелязване: дали по-старите са платени, не се знае.
     При водата „обща дължима сума“ включва старото салдо. Надплатеното се приспада, но старото задължение е
     предишната фактура, която си има свой ред: ако се прибави и тук, ще се брои два пъти.
     """
-    out = []
+    marks = [min(d["due_date"], d["paid_on"] or d["due_date"]) for d in docs if d["paid"] and d["due_date"]]
+    since, out = min(today, max(min(marks, default=today), today - REMEMBERED)), []
     for d in docs:
-        if d["paid"] or not d["property"] or not d["due_date"] or d["due_date"] < today:
+        if d["paid"] or not d["property"] or not d["due_date"] or d["due_date"] < since:
             continue
         if prop and d["property"] != prop:
             continue
@@ -219,16 +231,19 @@ class Step:
 
 
 def month_step(ledger: Ledger, month: str, prop: str | None = None) -> Step | None:
+    """Спрямо предишния месец. Сметка, която още я няма в единия, не се брои и в другия: закъснялата вода не е икономия."""
     previous = mm.add(month, -1)
-    if previous not in ledger.months or previous < ledger.starts.get(prop, "") or not ledger.is_complete(previous, prop):
+    if previous not in ledger.months or previous < ledger.starts.get(prop, "") or not (
+            ledger.is_complete(previous, prop) and ledger.is_complete(month, prop)):
         return None
-    now = ledger.select(prop, [month]).groupby(["property", "service"])["amount"].sum()
-    old = ledger.select(prop, [previous]).groupby(["property", "service"])["amount"].sum()
-    if now.empty or old.empty:
+    absent = {*ledger.missing_in(month, prop), *ledger.missing_in(previous, prop)}
+    now, old = ({pair: amount for pair, amount in ledger.bills(m, prop).items() if pair not in absent}
+                for m in (month, previous))
+    if not now or not old:
         return None
-    diff = now.sub(old, fill_value=0.0)
-    driver = diff.abs().idxmax()
-    return Step(month, previous, float(diff.sum()), driver[0], driver[1], float(diff[driver]))
+    diff = {pair: now.get(pair, 0.0) - old.get(pair, 0.0) for pair in sorted({*now, *old})}
+    driver = max(diff, key=lambda pair: abs(diff[pair]))
+    return Step(month, previous, sum(diff.values()), *driver, diff[driver])
 
 
 def by_year(ledger: Ledger, prop: str | None = None) -> dict[str, dict[str, float]]:
@@ -241,22 +256,72 @@ def by_year(ledger: Ledger, prop: str | None = None) -> dict[str, dict[str, floa
     return out
 
 
-def average_month(ledger: Ledger, prop: str, months: list[str]) -> tuple[float, int]:
-    """Средният пълен месец на един апартамент и от колко месеца е. (0, 0), ако няма нито един."""
-    since = ledger.full_since(months, prop)
-    totals = [ledger.total(m, prop) for m in months if m >= since and ledger.is_complete(m, prop)]
-    return (sum(totals) / len(totals), len(totals)) if totals else (0.0, 0)
+@dataclass(frozen=True)
+class Average:
+    """Средният месец и от кои месеци е."""
+    amount: float
+    months: list[str]
+    full: bool = True  # False: още няма нито един месец с всички сметки
 
 
-def at_current_prices(rows: pd.DataFrame) -> float:
-    """Колко биха стрували същите количества по последната известна цена. Таксите остават, каквито са били."""
-    bills = [Bill(*bill) for bill in zip(*(rows.sort_values("month", kind="stable")[c] for c in Bill._fields))]
-    latest = {b.part: b.price for b in bills if not isnan(b.price)}
-    return sum(b.amount + (0.0 if isnan(b.price) else b.qty * (latest[b.part] - b.price)) for b in bills)
+def average(ledger: Ledger, months: list[str], prop: str | None = None) -> Average:
+    """Само от месеците, за които ги има всички сметки. Докато няма такива, от всички с данни."""
+    since, have = ledger.full_since(months, prop), set(ledger.select(prop, months)["month"])
+    counted = [m for m in months if m in have and m >= since and ledger.is_complete(m, prop)]
+    used = counted or [m for m in months if m in have]
+    return Average(sum(ledger.total(m, prop) for m in used) / max(len(used), 1), used, bool(counted))
 
 
-def next_year(ledger: Ledger, recurring: list[dict], taxes: list[dict], prop: str | None = None,
-              overrides: Mapping[tuple[str, str, str], float] | None = None) -> float | None:
+def since_new_flat(ledger: Ledger, months: list[str]) -> tuple[list[str], Average] | None:
+    """Апартамент, появил се по средата на периода: (кой, средният месец с него). Общото средно е по-ниско от него."""
+    flats = {p: start for p, start in ledger.starts.items() if p != COMMON}
+    joined = max(flats.values(), default="")
+    if not flats or not months[0] < joined <= months[-1]:
+        return None
+    together = [m for m in average(ledger, months).months if m >= joined]
+    if not together:
+        return None
+    return [p for p, start in flats.items() if start == joined], Average(
+        sum(ledger.total(m) for m in together) / len(together), together)
+
+
+class Priced(NamedTuple):
+    """Количество по последната известна цена."""
+    name: str  # дневна, нощна или празно
+    qty: float
+    price: float
+
+
+@dataclass(frozen=True)
+class Ahead:
+    """Един разход през следващите 12 месеца и от какво е сметнат."""
+    property: str
+    service: str
+    amount: float
+    known: int = 12                  # мерена услуга: от колко месеца се съди
+    parts: tuple[Priced, ...] = ()   # количеството за тези месеци
+    rest: float = 0.0                # и таксите за тях, които не зависят от количеството
+    monthly: tuple[float, ...] = ()  # постоянен разход: по колко е всеки от дванайсетте месеца
+
+
+def at_current_prices(bills: list[Bill]) -> tuple[tuple[Priced, ...], float]:
+    """(същите количества по последната цена, останалото). Таксите и сметките без количество остават, каквито са били.
+
+    bills: по реда на месеците.
+    """
+    qty, latest, rest = defaultdict(float), {}, 0.0
+    for b in bills:
+        if isnan(b.price):
+            rest += b.amount
+        else:
+            qty[b.part] += b.qty
+            latest[b.part] = b.price
+            rest += b.amount - b.qty * b.price
+    return tuple(Priced(part, qty[part], latest[part]) for part in latest), rest
+
+
+def forecast(ledger: Ledger, recurring: list[dict], taxes: list[dict], prop: str | None = None,
+             overrides: Mapping[tuple[str, str, str], float] | None = None) -> list[Ahead] | None:
     """Следващите 12 месеца: ток, вода и парно колкото през последната година, но по сегашните цени.
 
     Постоянните разходи са по вече известните цени за всеки месец, а въведеното за месец напред (overrides) е точната му
@@ -265,23 +330,38 @@ def next_year(ledger: Ledger, recurring: list[dict], taxes: list[dict], prop: st
     """
     last = ledger.last_complete(prop) or ledger.months[-1]  # сметките за новия месец идват една по една
     past, ahead = mm.span(mm.add(last, -11), last), mm.span(mm.add(last, 1), mm.add(last, 12))
-    rows = ledger.rows[ledger.rows["source"].isin(["pdf", "excel", "manual"])]
-    total = 0.0
+    bills: dict[tuple[str, str], list[tuple[str, Bill]]] = defaultdict(list)  # книгата е подредена по месеци
+    for p, service, month, source, *bill in zip(
+            *(ledger.rows[c] for c in ("property", "service", "month", "source", *Bill._fields))):
+        if source in ("pdf", "excel", "manual"):
+            bills[p, service].append((month, Bill(*bill)))
+    out = []
     for (p, service), covered in ledger.covered.items():
         known = [m for m in past if m in covered]
         if prop not in (None, p) or not known or known[-1] < mm.add(last, -ACTIVE_MONTHS):  # спряна партида
             continue
         if service == "heating" and len(known) < 12:
             return None
-        mine = rows[(rows["property"] == p) & (rows["service"] == service) & rows["month"].isin(known)]
-        total += 12 * at_current_prices(mine) / len(known)
+        parts, rest = at_current_prices([bill for month, bill in bills[p, service] if month in known])
+        whole = sum(x.qty * x.price for x in parts) + rest
+        out.append(Ahead(p, service, 12 * whole / len(known), len(known), parts, rest))
     for (p, service), tariffs in group_recurring(recurring).items():
         if prop in (None, p) and service in ledger.services:
-            total += sum((overrides or {}).get((service, p, m), price_in(tariffs, m)) for m in ahead)
-    if "tax" in ledger.services:
-        total += sum((tax_amount(item, int(m[:4]))[0] or 0.0) / 12
-                     for item in taxes if prop in (None, item["property"]) for m in ahead)
-    return total
+            monthly = tuple((overrides or {}).get((service, p, m), price_in(tariffs, m)) for m in ahead)
+            out.append(Ahead(p, service, sum(monthly), monthly=monthly))
+    for p in dict.fromkeys(item["property"] for item in taxes):
+        if prop in (None, p) and "tax" in ledger.services:
+            monthly = tuple(sum(tax_amount(item, int(m[:4]), ledger.starts.get(p, ""))[0] or 0.0 for item in taxes
+                                if item["property"] == p) / 12 for m in ahead)
+            out.append(Ahead(p, "tax", sum(monthly), monthly=monthly))
+    return [x for x in out if abs(x.amount) >= 0.005]
+
+
+def next_year(ledger: Ledger, recurring: list[dict], taxes: list[dict], prop: str | None = None,
+              overrides: Mapping[tuple[str, str, str], float] | None = None) -> float | None:
+    """Сборът на forecast(); None, ако не може да се прецени."""
+    lines = forecast(ledger, recurring, taxes, prop, overrides)
+    return None if lines is None else sum(x.amount for x in lines)
 
 
 @dataclass
@@ -305,23 +385,27 @@ def recurring_name(tariff: dict, operator: str = "") -> str:
     return f"{SERVICES[tariff['service']]} {detail}".strip()
 
 
-def fixed_costs(recurring: list[dict], taxes: list[dict], month: str, agreements: Sequence[dict] = ()) -> list[FixedCost]:
+def fixed_costs(recurring: list[dict], taxes: list[dict], month: str, agreements: Sequence[dict] = (),
+                starts: Mapping[str, str] | None = None) -> list[FixedCost]:
+    """Постоянните разходи през месеца. starts: първият месец на всеки апартамент, виж ledger.tax_year()."""
     out = []
     for (prop, service), tariffs in group_recurring(recurring).items():
-        tariff, _ = tariff_for(tariffs, month)
-        monthly = monthly_amount(tariff)
-        later = [t for t in tariffs if t["valid_from"] > month and t is not tariff]
+        tariff, early = tariff_for(tariffs, month)
+        waiting = early and not tariff.get("backfill", True)  # започва от бъдещ месец: още не се плаща
+        monthly = 0.0 if waiting else monthly_amount(tariff)
+        later = [t for t in tariffs if t["valid_from"] > month and (waiting or t is not tariff)]
         contract = contracts.current(agreements, service, prop, mm.bounds(month)[1])
         out.append(FixedCost(prop, service, recurring_name(tariff, contract["operator"] if contract else ""), monthly,
                              12 * monthly, tariff["valid_from"], tariff,
                              min(later, key=lambda t: t["valid_from"], default=None), contract))
     year = int(month[:4])
     for prop in dict.fromkeys(item["property"] for item in taxes):
-        due = [(item, amount) for item in taxes if item["property"] == prop and (amount := tax_amount(item, year)[0])]
+        since = None if starts is None else starts.get(prop, "")  # апартамент само с данък няма първи месец
+        due = [(tax_year(item, year, since), amount) for item in taxes
+               if item["property"] == prop and (amount := tax_amount(item, year, since)[0])]
         if due:
             total = sum(amount for _, amount in due)
-            known = min(max(y for y in item["amounts"] if y <= year) for item, _ in due)
             name = SERVICES["tax"] + (f", {len(due)} обекта" if len(due) > 1 else "")
-            out.append(FixedCost(prop, "tax", name, total / 12, total, str(known), None))
+            out.append(FixedCost(prop, "tax", name, total / 12, total, str(min(known for known, _ in due)), None))
     order = {s: i for i, s in enumerate(RECURRING)}
     return sorted(out, key=lambda c: (order.get(c.service, 99), -c.yearly))

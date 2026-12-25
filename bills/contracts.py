@@ -10,6 +10,7 @@ OPERATORS = ("A1", "Yettel", "Vivacom")  # с тях започва списък
 LOOKALIKES = str.maketrans("АВЕКМНОРСТХ", "ABEKMHOPCTX")  # „А1“ на кирилица е същият оператор
 REMIND_DAYS = 60       # толкова преди края таблото започва да напомня
 ALARM_DAYS = (30, 7)   # напомнянията във файла за календара
+SETTLING_IN = 3        # до толкова месеца след първата сметка договорът е първият в новото жилище
 
 
 def plain(operator: str) -> str:
@@ -75,20 +76,40 @@ def start_before(expires: date, months: int) -> date:
     return mm.later(expires + timedelta(days=1), -months)
 
 
-def is_next(contract: dict, signed: date) -> bool:
-    """С това начало вече е следващият договор, а не поправка на този: започва около края му или по-късно."""
+def renewed_from(contract: dict, signed: date | None, expires: date | None) -> date | None:
+    """Откога е следващият договор, ако с тези дати е въведен вече той. None: само поправка на този.
+
+    Преместен напред край при същото начало е подновяване от деня след стария край. Ново начало е следващ договор, ако е
+    около този край или по-късно.
+    """
     began, ended = contract["signed"], contract["expires"]
-    return ended is not None and signed > mm.later(ended, -1) and (began is None or signed >= mm.later(began, 1))
+    if ended is None or (expires is not None and expires < mm.later(ended, 1)):
+        return None
+    if signed == began:
+        return None if expires is None else ended + timedelta(days=1)
+    return signed if signed and signed > mm.later(ended, -1) and (began is None or signed >= mm.later(began, 1)) else None
 
 
-def beginnings(contracts: list[dict]) -> dict[tuple[str, str], str]:
-    """(апартамент, услуга) -> януари на годината, в която започва първият договор."""
-    out: dict[tuple[str, str], str] = {}
-    for c in contracts:
-        if c["signed"]:
-            pair, year = (c["property"], c["service"]), f"{c['signed'].year}-01"
-            out[pair] = min(out.get(pair, year), year)
-    return out
+def _first(contracts: list[dict], service: str, prop: str) -> date | None:
+    """Началото на първия договор, ако е въведено."""
+    return min((c["signed"] for c in history(contracts, service, prop) if c["signed"]), default=None)
+
+
+def first_year(contracts: list[dict], service: str, prop: str) -> str:
+    """Януари на годината, в която започва първият договор. Празно: не се знае."""
+    signed = _first(contracts, service, prop)
+    return f"{signed.year}-01" if signed else ""
+
+
+def service_start(contracts: list[dict], service: str, prop: str, flat: str) -> str:
+    """От кой месец услугата я има в апартамента. flat: първият месец със сметки за него.
+
+    Договор, започнал скоро след това, е първият в новото жилище и преди него няма какво да се приема. По-късен договор
+    не значи, че дотогава услугата я е нямало.
+    """
+    signed = _first(contracts, service, prop)
+    month = first_bill(signed) if signed else ""
+    return month if flat < month <= mm.add(flat, SETTLING_IN) else flat
 
 
 def operator_in(contracts: list[dict], service: str, prop: str, month: str) -> str:
@@ -119,6 +140,14 @@ def whole_months(start: date, end: date) -> int:
 def term(signed: date, expires: date) -> int:
     """За колко месеца е договорът. Последният ден влиза: 16.04.2025 – 15.04.2027 са 24 месеца, а не 23."""
     return whole_months(signed, expires + timedelta(days=1))
+
+
+def length(signed: date, expires: date) -> str:
+    """„24 месеца“, „6 месеца и 10 дни“"""
+    months = term(signed, expires)
+    days = (expires - mm.later(signed, months)).days + 1
+    parts = [f"{n} {one if n == 1 else many}" for n, one, many in ((months, "месец", "месеца"), (days, "ден", "дни")) if n]
+    return " и ".join(parts)
 
 
 def left(expires: date, today: date) -> str:

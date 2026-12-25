@@ -121,8 +121,8 @@ if book.covered:
 
 # ---------- списък ----------
 
-prop, months, _ = ui.filters(book)
-listed = [d for d in docs if prop in (None, d["property"]) and set(months_of(d)) & set(months)]
+prop, period = ui.filters(book)
+listed = [d for d in docs if prop in (None, d["property"]) and set(months_of(d)) & set(period.months)]
 st.caption(f"{ui.count(len(listed), 'документ', 'документа')}. Избери ред за детайли и оригиналния PDF.")
 table = pd.DataFrame([{
     "Месец": month_text(d), "Услуга": SERVICES[PROVIDERS[d["provider"]][0]],

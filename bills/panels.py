@@ -1,26 +1,29 @@
 """Панели за повече от една страница: липсващи фактури, договорът с оператор, телефонът за месеца, един месец отблизо."""
 from __future__ import annotations
 
+from collections.abc import Collection
 from datetime import date
 from html import escape
+from itertools import groupby
 
 import streamlit as st
 
-from . import contracts, forms, gaps, insights, library, payments, theme, ui, usage
+from . import contracts, forms, gaps, insights, library, payments, prices, theme, ui, usage
 from . import months as mm
-from .config import COMMON, DOC_TYPES, PROVIDERS, SERVICES
+from .config import COMMON, DOC_TYPES, PROVIDERS, SERVICES, UNITS
 from .ledger import Ledger, monthly_amount, tariff_for
 from .pdf import ANNUAL, INVOICE
 from .ui import eur, num
 
 PAGE_OF = {"phone": ("Телефон", "views/phone.py"), "internet": ("Интернет", "views/internet.py"),
            "tax": ("Данъци", "views/taxes.py")}  # разходите със свой таб
+SOON = 3  # толкова дни преди срока фактурата за плащане е в червено
 SOURCE = {"fixed": "редовна цена", "manual": "въведено на ръка", "excel": "от стария Excel",
           "assumed": "по първата известна цена"}
 
 
-def missing_rows(items: list[gaps.Gap], where: str, limit: int = 6) -> None:
-    """Липсващите фактури с очакваната сума. Сумата може да се впише направо от реда."""
+def missing_rows(items: list[gaps.Gap], where: str, limit: int = 6, about: str = "") -> None:
+    """Липсващите фактури с очакваната сума. Сумата може да се впише направо от реда. about: какво да пише под името."""
     names = ui.store().properties()
     t = theme.tokens()
     runs = gaps.grouped(items)
@@ -30,7 +33,8 @@ def missing_rows(items: list[gaps.Gap], where: str, limit: int = 6) -> None:
         period = mm.ranges([x.month for x in run])
         row = ui.line(key)
         row.html(f"{ui.key(t, g.service)}{escape(ui.pair_name(g.property, g.service, names))}, {period}<br>"
-                 f"<small class='b-muted'>{ui.estimate(run) or 'сумата не е ясна'}</small>", width="stretch")
+                 f"<small class='b-muted'>{f'{about}, ' if about else ''}{ui.estimate(run) or 'сумата не е ясна'}</small>",
+                 width="stretch")
         with row.popover("Впиши", help="Впиши сумата, ако фактурата я няма"):
             known = None not in [x.amount for x in run]
             text = st.text_input("Сума с ДДС, €" if len(run) == 1 else f"Общо за {len(run)} месеца, с ДДС, €",
@@ -62,7 +66,7 @@ def when(e: gaps.Expected) -> str:
     return f"{'след' if e.later else 'около'} {e.about:%d.%m}"
 
 
-def expected_table(items: list[gaps.Expected], today: date) -> None:
+def expected_table(items: list[gaps.Expected], today: date, title: str = "Следваща фактура") -> None:
     """Кога идва следващата фактура от всеки доставчик."""
     names = ui.store().properties()
     t = theme.tokens()
@@ -70,27 +74,110 @@ def expected_table(items: list[gaps.Expected], today: date) -> None:
     for e in items:
         text = when(e)
         if e.late:
-            text = f'<b style="color:{t.heating}">закъснява</b>, чакахме я {text}'
-        elif e.about <= today and not e.later:
+            text = f'<b style="color:{t.urgent}">закъснява</b>, чакахме я {text}'
+        elif e.out:
             text = "би трябвало вече да е излязла"
+        elif e.about <= today and not e.later:
+            text = "всеки момент"
         rows.append([f"{ui.key(t, e.service)}{escape(ui.pair_name(e.property, e.service, names))}", text])
-    ui.html(ui.table(["Следваща фактура", ""], rows))
+    ui.html(ui.table([title, ""], rows))
 
 
-SPIKES = {"electricity": ("Ток", "kWh", "Виж кой уред е работил повече."),
-          "water": ("Вода", "m³", "Виж за теч."),
-          "hot_water": ("Топла вода", "MWh", "Виж за теч или сгрешен отчет.")}
+# ---------- таблото: какво има да се плати и какво чака действие ----------
+
+def to_pay(docs: list[dict], today: date, prop: str | None, services: Collection[str]) -> None:
+    """Неплатените фактури със срока на всяка. „Платих“ маха реда, а сгрешеното се връща оттам."""
+    store, names, red = ui.store(), ui.store().properties(), theme.tokens().urgent
+    due = [d for d in insights.upcoming(docs, today, prop) if d["service"] in services]
+    if due:
+        st.markdown(f"**{eur(sum(d['to_pay_eur'] for d in due))}** по {ui.count(len(due), 'фактура', 'фактури')}")
+    else:
+        st.caption("Няма неплатени фактури.")
+    with st.container(gap=None):
+        for d in due:
+            row, late = ui.line(f"due_{d['id']}"), d["due_date"] < today
+            term = f"срокът мина на {d['due_date']:%d.%m}" if late else f"до {ui.due(d['due_date'], today)}"
+            if late or (d["due_date"] - today).days <= SOON:
+                term = f'<b style="color:{red}">{term}</b>'
+            term = f"за {_month_names(d)}, {term}"
+            if offer := d["discount"]:
+                term += f"<br>до {offer.until:%d.%m}: {eur(offer.amount)} отстъпка"
+            row.html(f"{escape(ui.pair_name(d['property'], d['service'], names, prop))}<br>"
+                     f"<small class='b-muted'>{term}</small>", width="stretch")
+            row.html(f"<div class='b-r b-strong'>{eur(d['to_pay_eur'])}</div>", width="content")
+            if row.button("Платих", key=f"paid_{d['id']}", help="Отбелязва я като платена"):
+                store.set_paid(d["id"], True)
+                st.session_state["just_paid"] = d["id"]
+                st.rerun()
+        if prop in (None, COMMON) and "phone" in services:
+            phone_line(today)
+        if last := next((d for d in docs if d["id"] == st.session_state.get("just_paid") and d["paid"]), None):
+            row = ui.line("just_paid")
+            row.html(f"<small class='b-muted'>Платена: {escape(ui.pair_name(last['property'], service_of(last), names))}, "
+                     f"{eur(last['total_eur'])}</small>", width="stretch")
+            if row.button("Върни", icon=":material/undo:", type="tertiary", key="undo_paid", help="Не е платена още"):
+                store.set_paid(last["id"], False)
+                st.rerun()
 
 
-def spike_warnings(docs: list[dict], months: list[str], prop: str | None = None) -> None:
-    """„Вода, Люлин: през ноември 2026 са 12 m³, а обикновено са около 7“. Мълчи, когато всичко е наред."""
-    names = ui.store().properties()
-    found = [spike for p in names if prop in (None, p) for spike in insights.spikes(docs, p)]
-    for x in found:
-        if x.month in months[-2:]:  # спряна партида не напомня вечно
-            name, unit, hint = SPIKES[x.what]
-            st.warning(f"**{name}, {names[x.property]}**: през {mm.label(x.month, full=True)} са {ui.measure(x.now, unit)}, "
-                       f"а обикновено са около {ui.measure(x.usual, unit)}. {hint}", icon=":material/trending_up:")
+def _month_names(d: dict) -> str:
+    """„ноември“, „октомври – ноември“: месеците на фактурата, без годината."""
+    months = [mm.label(m, full=True).split()[0] for m in mm.pieces(d["period_start"], d["period_end"])]
+    return months[0] if len(months) == 1 else f"{months[0]} – {months[-1]}"
+
+
+def service_of(d: dict) -> str:
+    return PROVIDERS[d["provider"]][0]
+
+
+# какво -> (услуга, име, мярка, къде да се търси причината)
+SPIKES = {"electricity": ("electricity", "Ток", "kWh", "Виж кой уред е работил повече."),
+          "water": ("water", "Вода", "m³", "Виж за теч."),
+          "hot_water": ("heating", "Топла вода", "MWh", "Виж за теч или сгрешен отчет.")}
+
+
+def attention(missing: list[gaps.Gap], coming: list[gaps.Expected], today: date, prop: str | None,
+              services: Collection[str]) -> None:
+    """„Иска внимание“: всеки ред е с бутона, който го решава. Без нито един картата я няма."""
+    store = ui.store()
+    names, everyone, book = store.properties(), store.contracts(), ui.get_ledger()
+    ready = [e for e in coming if e.out]
+    asked = {(e.property, e.service, e.month) for e in ready}
+    missing = [g for g in missing if (g.property, g.service, g.month) not in asked]
+    spikes = [x for x in ui.spikes(prop)
+              if x.month in book.months[-2:] and SPIKES[x.what][0] in services]  # спряна партида не напомня вечно
+    ending = [c for c in contracts.ending(everyone, today) if prop in (None, c["property"]) and c["service"] in services
+              and contracts.is_urgent(everyone, c, today)]
+    unknown = book.unassigned if prop is None else []
+    if not (ready or spikes or ending or unknown or missing):
+        return
+    with st.card("Иска внимание"), st.container(gap=None):
+        def line(key: str, icon: str, text: str):
+            row = ui.line(f"todo_{key}")
+            row.markdown(f":orange[:material/{icon}:] {text}", width="stretch")
+            return row
+
+        for e in ready:
+            row = line(f"{e.service}_{e.property}_{e.month}", "receipt_long",
+                       f"**{ui.pair_name(e.property, e.service, names)}**: фактурата за {mm.label(e.month, full=True)} "
+                       + ("закъснява, чакахме я " if e.late else "вече трябва да е излязла, ") + f"{when(e)}.")
+            row.page_link("views/invoices.py", label="Качи я", icon=":material/upload_file:")
+        if unknown:
+            row = line("unknown", "location_off", f"{ui.count(len(unknown), 'фактура е', 'фактури са')} за непознат адрес и "
+                                                  f"не {'влиза' if len(unknown) == 1 else 'влизат'} в сметките.")
+            row.page_link("views/invoices.py", label="Избери апартамент", icon=":material/arrow_forward:")
+        for x in spikes:
+            _, name, unit, hint = SPIKES[x.what]
+            line(f"{x.what}_{x.property}", "trending_up",
+                 f"**{name}, {names[x.property]}**: през {mm.label(x.month, full=True)} са {ui.measure(x.now, unit)}, а "
+                 f"обикновено са около {ui.measure(x.usual, unit)}. {hint}")
+        for c in ending:
+            row = line(f"contract_{c['id']}", "event_busy",
+                       f"**{contract_name(c)}**: договорът {'изтече' if c['expires'] < today else 'изтича'} на "
+                       f"{ui.day(c['expires'])}, {contracts.left(c['expires'], today)}.")
+            if row.button("Нов договор", icon=":material/add:", key=f"renew_{c['id']}"):
+                forms.edit_contract(c["service"], c["property"])
+        missing_rows(missing, "overview", limit=3, about="липсва фактура")
 
 
 def last_invoice(d: dict, lines: list[usage.Line]) -> None:
@@ -124,29 +211,16 @@ def contract_name(c: dict) -> str:
     return f"{ui.contract_subject(c)}, {c['operator']}"
 
 
-def contract_warnings(today: date) -> None:
-    """Напомня два месеца по-рано; изтеклият договор остава на екрана, докато не се въведе нов."""
-    everyone = ui.store().contracts()
-    for c in contracts.ending(everyone, today):
-        if contracts.is_urgent(everyone, c, today):
-            tense = "изтече" if c["expires"] < today else "изтича"
-            row = st.container(horizontal=True, vertical_alignment="center", gap="small")
-            row.warning(f"**{contract_name(c)}**: договорът {tense} на {ui.long_day(c['expires'])} "
-                        f"({contracts.left(c['expires'], today)}).", icon=":material/event_busy:", width="stretch")
-            row.page_link(PAGE_OF[c["service"]][1], label="Въведи новия", icon=":material/arrow_forward:")
-
-
-def contract_lines(today: date, prop: str | None = None) -> None:
-    """Кога изтича всеки договор, най-близкият е първи."""
+def contract_lines(today: date, prop: str | None, services: Collection[str]) -> str:
+    """Таблица кога изтича всеки договор, най-близкият е първи. Празно: няма нито един с край."""
     everyone, rows = ui.store().contracts(), []
     for c in contracts.ending(everyone, today):
-        if prop in (None, c["property"]):
+        if prop in (None, c["property"]) and c["service"] in services:
             after = contracts.following(everyone, c)
             then = f"<br><small class='b-muted'>после {escape(after['operator'])}</small>" if after else ""
             rows.append([escape(contract_name(c)) + then,
                          f"{ui.day(c['expires'])}<br><small class='b-muted'>{contracts.left(c['expires'], today)}</small>"])
-    if rows:
-        ui.html(ui.table(["Договор", "Изтича"], rows))
+    return ui.table(["С кого", "Изтича"], rows) if rows else ""
 
 
 def contract_card(card, service: str, prop: str, today: date) -> None:
@@ -160,7 +234,7 @@ def contract_card(card, service: str, prop: str, today: date) -> None:
     key = f"{service}_{prop}"
     facts = []
     if contract:
-        term = f"за {contracts.term(contract['signed'], ends)} месеца" if contract["signed"] and ends else ""
+        term = f"за {contracts.length(contract['signed'], ends)}" if contract["signed"] and ends else ""
         facts += [("Оператор", contract["operator"], term),
                   ("Край на договора", *((ui.day(ends), contracts.left(ends, today)) if ends else ("без срок", "")))]
     if price and price["per"] == "year":
@@ -195,7 +269,7 @@ def contract_card(card, service: str, prop: str, today: date) -> None:
         if row.button("Нов договор" if contract else "Въведи договора", icon=":material/add:", key=f"contract_new_{key}",
                       type="secondary" if contract and not (urgent and not after) else "primary"):
             forms.edit_contract(service, prop)
-        if contract and row.button("Поправи", icon=":material/edit:", help="Оператор, край на договора, срок, бележка",
+        if contract and row.button("Поправи", icon=":material/edit:", help="Оператор, начало, край, бележка",
                                    key=f"contract_fix_{key}"):
             forms.edit_contract(service, prop, contract)
         if row.button("Цена", icon=":material/euro:", help="Нова цена от избран месец", key=f"contract_price_{key}"):
@@ -261,7 +335,7 @@ def phone_line(today: date) -> None:
     row = ui.line("phone")
     row.html(f"Телефон за {mm.label(month, full=True)}<br>"
              f"<small class='b-muted'>още не е въведен, по договор е {eur(usual)}</small>", width="stretch")
-    with row.popover("Впиши", help="Впиши колко си платил"):
+    with row.popover("Платих", help="Впиши колко си платил"):
         amount = ui.parse_amount(st.text_input("Платено, €", value=num(usual), key=f"phone_amount_{month}"))
         pressed = st.button("Запази", type="primary", key=f"phone_save_{month}")
         if pressed and amount is None:
@@ -270,6 +344,85 @@ def phone_line(today: date) -> None:
             ui.store().set_overrides({(*payments.PHONE, month): amount})
             st.toast(f"Записано: телефон за {mm.label(month, full=True)}, {eur(amount)}")
             st.rerun()
+
+
+# ---------- как е сметнато ----------
+
+THE = {"electricity": "токът", "water": "водата", "heating": "парното"}
+PLACES = {"electricity": 4, "water": 2, "heating": 2}  # знаци след запетаята в цената за единица
+PART = {prices.DAY: " дневна", prices.NIGHT: " нощна", "": ""}
+
+
+def absent_text(items: list[gaps.Gap], prop: str | None = None) -> str:
+    """„токът и водата в Овча купел, около 10,00 €“"""
+    names, flats, together = ui.store().properties(), {}, {}
+    for g in items:
+        flats.setdefault(THE[g.service], []).append(names[g.property])
+    for service, where in flats.items():
+        together.setdefault(tuple(where), []).append(service)
+    text = ", ".join(ui.listed(services) + ("" if prop else f" в {ui.listed(list(where))}")
+                     for where, services in together.items())
+    known = [g.amount for g in items]
+    return text if None in known else f"{text}, около {eur(sum(known))}"
+
+
+def explain(book: Ledger, period: ui.Period, prop: str | None) -> None:
+    """Прозорец с аритметиката зад сборовете: всяко число може да се провери с калкулатор."""
+    ui.window("Как е сметнато", _explain, book, period, prop, width="medium")
+
+
+def _explain(book: Ledger, period: ui.Period, prop: str | None) -> None:
+    store, names, months = ui.store(), ui.store().properties(), period.whole
+    total, average = sum(book.total(m, prop) for m in months), insights.average(book, months, prop)
+
+    def fact(key: str, title: str, how: str, value: float) -> None:
+        row = ui.line(f"explain_{key}")
+        row.html(f"<b>{escape(title)}</b><br><small class='b-muted'>{how}</small>", width="stretch")
+        row.html(f"<div class='b-r b-strong'>{eur(value)}</div>", width="content")
+
+    def division(average: insights.Average) -> str:
+        whole = sum(book.total(m, prop) for m in average.months)
+        return f"{eur(whole)} : {ui.count(len(average.months), 'месец', 'месеца')}"
+
+    with st.container(gap=None):
+        fact("total", "Общо", f"Сборът на месеците от {mm.label(months[0], full=True)} до "
+             f"{mm.label(months[-1], full=True)}. Всяка фактура е в месеца, за който е, а прогнозните са изравнени по "
+             "реалния отчет след тях.", total)
+        left_out = "" if len(average.months) == len(months) else ". Влизат само месеците с всички сметки"
+        fact("average", "Средно на месец", division(average) + left_out, average.amount)
+        if prop is None and (joined := insights.since_new_flat(book, months)):
+            flats, together = joined
+            fact("joined", f"Средно с {ui.listed([names[p] for p in flats])}",
+                 f"{division(together)}, от {mm.label(together.months[0], full=True)} насам", together.amount)
+    if period.choice != ui.LAST_12:
+        return
+    lines = insights.forecast(book, store.recurring(), store.taxes(), prop, store.overrides())
+    st.markdown("**За година напред**")
+    if lines is None:
+        st.caption("Няма прогноза: за парното трябват сметките за 12 месеца.")
+        return
+    st.caption("Ток, вода и парно: колкото през последните 12 месеца, но по последната цена. Останалото е по въведените "
+               "цени, договори и данъци. Еднократните разходи не се повтарят.")
+    order = {s: i for i, s in enumerate(SERVICES)}
+    body = [[f"{ui.key(theme.tokens(), x.service)}{escape(ui.pair_name(x.property, x.service, names, prop))}"
+             f"{f', {names[COMMON].lower()}' if x.service == 'tax' and x.property == COMMON else ''}<br>"
+             f"<small class='b-muted' style='white-space:normal'>{_how(x)}</small>", eur(x.amount)]
+            for x in sorted(lines, key=lambda x: (order[x.service], list(names).index(x.property)))]
+    ui.html(ui.table(["", "за 12 месеца"], [*body, ["Общо", eur(sum(x.amount for x in lines))]], total=True))
+
+
+def _how(x: insights.Ahead) -> str:
+    """„60 m³ по 2,00 €“, „1 × 10,00 € и 11 × 12,00 €“"""
+    if x.monthly:
+        runs = [(len(list(same)), amount) for amount, same in groupby(x.monthly, key=lambda a: round(a, 2))]
+        if len(runs) == 1 and abs(12 * runs[0][1] - x.amount) >= 0.005:  # на месец не е точно в стотинки
+            return f"годишната сума, по {eur(runs[0][1])} на месец"
+        return ui.listed([f"{n} × {eur(amount)}" for n, amount in runs])
+    parts = [f"{ui.measure(p.qty, UNITS[x.service])}{PART[p.name]} по {eur(p.price, PLACES[x.service])}" for p in x.parts]
+    if abs(x.rest) >= 0.1:
+        parts.append(f"{eur(x.rest)} {'дялово разпределение' if x.service == 'heating' else 'закръгления'}")
+    text = ui.listed(parts)
+    return text if x.known == 12 else f"{text} за {ui.count(x.known, 'месец', 'месеца')}, преизчислено за 12"
 
 
 # ---------- един месец отблизо ----------

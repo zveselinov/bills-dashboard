@@ -51,7 +51,7 @@ CREATE TABLE IF NOT EXISTS documents (
     unit TEXT,
     details TEXT NOT NULL DEFAULT '{}',
     warnings TEXT NOT NULL DEFAULT '[]',
-    paid INTEGER NOT NULL DEFAULT 0,
+    paid INTEGER NOT NULL DEFAULT 0,  -- 20260315: отбелязана е на 15.03.2026; 1: отбелязана, без да се знае кога
     filename TEXT NOT NULL,
     stored_path TEXT NOT NULL,
     sha256 TEXT NOT NULL,
@@ -139,6 +139,7 @@ def _decoded(row: dict) -> dict:
     for f in DATE_FIELDS:
         row[f] = date.fromisoformat(row[f]) if row[f] else None
     row["total_eur"] = to_eur(row["total"], row["currency"])
+    row["paid_on"] = datetime.strptime(str(row["paid"]), "%Y%m%d").date() if row["paid"] > 1 else None
     return row
 
 
@@ -293,7 +294,7 @@ class Store:
 
     def set_paid(self, doc_id: int, paid: bool) -> None:
         with self._db() as db:
-            db.execute("UPDATE documents SET paid = ? WHERE id = ?", (int(paid), doc_id))
+            db.execute("UPDATE documents SET paid = ? WHERE id = ?", (int(f"{date.today():%Y%m%d}") if paid else 0, doc_id))
 
     # ---------- файлове в папката с фактурите ----------
 

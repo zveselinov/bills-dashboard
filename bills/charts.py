@@ -80,6 +80,11 @@ class Chart:
     def horizontal(self, y: float, line: dict) -> None:
         self.shapes.append(dict(type="line", x0=0, x1=1, xref="x domain", y0=y, y1=y, yref="y", line=line))
 
+    def band(self, at: int, color: str) -> None:
+        """Фон зад целия месец."""
+        self.shapes.append(dict(type="rect", x0=at - 0.5, x1=at + 0.5, xref="x", y0=0, y1=1, yref="y domain", layer="below",
+                                fillcolor=color, opacity=0.55, line=dict(width=0)))
+
     def beginning(self, t: Tokens, at: int, text: str, left: bool, **annotation) -> None:
         """Линия преди месеца и какво започва с него. Текстът сочи към средата, за да не се удря в крайните числа."""
         self.vertical(at - 0.5, dict(color=t.axis, width=1))
@@ -144,12 +149,12 @@ def _drawn(values: Iterable[float], top: float) -> list[float | None]:
 
 def monthly_stack(t: Tokens, df: pd.DataFrame, months: list[str], *, height: int = 380, y_max: float | None = None,
                   y_min: float | None = None, ghosts: Collection[Ghost] = (), faded: Collection[str] = (),
-                  marks: dict[str, str] | None = None, average: float | None = None,
+                  marks: dict[str, str] | None = None, average: float | None = None, chosen: str = "",
                   narrow: bool = False) -> go.Figure:
     """Разход по месеци, натрупан по услуги.
 
     ghosts: липсващите фактури; faded: непълни месеци, за които и очаквана сума няма, рисуват се избледнели;
-    marks: месец -> какво започва тогава.
+    marks: месец -> какво започва тогава; chosen: месецът, който се разглежда горе, е с фон.
     """
     marks = marks or {}
     missing: dict[str, list[Ghost]] = {}
@@ -218,6 +223,8 @@ def monthly_stack(t: Tokens, df: pd.DataFrame, months: list[str], *, height: int
         chart.note(x=1, xref="paper", y=average, text=f"средно<br>{num(average, 0)}{NBSP}€", xanchor="left",
                    yanchor="middle", xshift=6, align="left", color=t.muted, size=13)
         chart.layout["margin"]["r"] = 70
+    if chosen in months:
+        chart.band(months.index(chosen), t.grid)
     top = y_max if y_max is not None else float(tops.max() or 1) * 1.16
     low = y_min if y_min is not None else min(0.0, float(pivot.clip(upper=0).sum(axis=1).min()) * 1.3)
     chart.layout["yaxis"]["range"] = [low, top]

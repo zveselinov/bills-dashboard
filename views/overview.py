@@ -1,4 +1,4 @@
-"""Табло: колко струва месецът, как се движи разходът и защо."""
+"""Табло: колко струва месецът, какво има да се плати и свърши, как се движи разходът и защо."""
 from datetime import date
 
 import pandas as pd
@@ -17,83 +17,166 @@ if book.rows.empty:
 
 store, today = ui.store(), date.today()
 names = store.properties()
-prop, months, book = ui.filters(book, services=True)
-rows = book.select(prop, months)
-if rows.empty:
+if not book.covered:
+    row = st.container(horizontal=True, vertical_alignment="center")
+    row.info("Още няма фактури, виждат се само постоянните разходи.", icon=":material/upload_file:", width="stretch")
+    row.page_link("views/invoices.py", label="Качи фактури")
+with st.container(horizontal=True, vertical_alignment="center", gap="medium"):
+    prop = ui.choose_apartment()
+    book = ui.choose_services(book)
+have = set(book.select(prop)["month"])
+if not have:
     st.info("За този избор няма разходи.")
     ui.stop()
-month = book.last_complete(prop, months) or rows["month"].max()
+known = [m for m in book.months if m in have or book.missing_in(m, prop)]  # месец само с липсваща фактура също се вижда
+newest = book.last_complete(prop) or known[-1]
+coming = [e for e in gaps.expected(ui.get_ledger(), docs, today)
+          if prop in (None, e.property) and e.service in book.services]
 
 
-def where(p: str) -> str:
-    return "" if p == COMMON else f" в {names[p]}"
+# ---------- един месец: колко, за кого и за какво ----------
+
+def word(month: str) -> str:
+    """„ноември“: годината се вижда от заглавието."""
+    return mm.label(month, full=True).split()[0]
 
 
-# ---------- последният пълен месец ----------
+def choose_month() -> str:
+    """Стрелките до името на месеца. Докато не са пипнати, месецът е последният с всички сметки."""
+    state = st.session_state
+    month = state.get("month") if state.get("month") in known else newest
+    at = known.index(month)
+    row = st.container(horizontal=True, vertical_alignment="center", gap="small", key="month_choice")
+    for step, icon, name in ((-1, "chevron_left", "back"), (1, "chevron_right", "next")):
+        there = known[at + step] if 0 <= at + step < len(known) else None
+        row.button("", icon=f":material/{icon}:", key=f"month_{name}", disabled=there is None,
+                   help=mm.label(there, full=True).capitalize() if there else None,
+                   on_click=state.update, kwargs={"month": there})
+    row.title(mm.label(month, full=True).capitalize(), anchor=False, width="content")
+    if month != newest:
+        row.button(f"Към {word(newest)}", type="tertiary", key="month_newest", on_click=state.update, kwargs={"month": None})
+    return month
 
-def lead() -> str:
-    step = insights.month_step(book, month, prop)
-    if step is None:
-        return ""
-    previous = mm.label(step.previous, full=True).split()[0]
-    if abs(step.diff) < 1:
-        return f"Почти колкото през {previous}."
-    direction = "повече" if step.diff > 0 else "по-малко"
-    text = f"{eur(abs(step.diff))} {direction} от {previous}."
-    if abs(step.driver_diff) >= 1 and abs(step.driver_diff - step.diff) >= 0.01:  # иначе повтаря първото изречение
-        text += (f" Най-голямата промяна е {ui.service_name(step.service)}{where(step.property)}: "
-                 f"{signed(step.driver_diff)}.")
+
+def absent_in(month: str) -> str:
+    """„Още се чака токът в Люлин, около 26,00 €. Липсва водата в Люлин.“ Празно, ако всички сметки са тук."""
+    absent, told = ui.without_invoice(book, [month], prop), []
+    for awaited, one, many in ((True, "още се чака", "още се чакат"), (False, "липсва", "липсват")):
+        if mine := [g for g in absent if g.awaited == awaited]:
+            told.append(f"{one if len({g.service for g in mine}) == 1 else many} {panels.absent_text(mine, prop)}")
+    return "; ".join(told)
+
+
+def standing(month: str) -> str:
+    """Дошли ли са всички сметки за месеца: сумата отдолу се чете по друг начин, ако нещо го няма."""
+    if text := absent_in(month):
+        return f"{text[0].upper()}{text[1:]}."
+    if month != newest:
+        return "Всички сметки за месеца са тук."
+    text, after = "Последният месец с всички сметки.", mm.add(month, 1)
+    if after in known and (rest := absent_in(after)):
+        return f"{text} За {word(after)} {rest}."
+    if first := next((e for e in coming if e.month > month), None):
+        expected = f"първата се чака {panels.when(first)}" if first.about >= today else "още няма нито една"
+        return f"{text} За {word(first.month)} {expected}."
     return text
 
 
-now = book.select(prop, [month])
-left, right = st.columns([1, 1.05], gap="large", vertical_alignment="center")
+def lead(month: str) -> str:
+    step = insights.month_step(book, month, prop)
+    if step is None:
+        return ""
+    previous = word(step.previous)
+    if abs(step.diff) < 1:
+        return f"Почти колкото през {previous}."
+    text = f"{eur(abs(step.diff))} {'повече' if step.diff > 0 else 'по-малко'} от {previous}"
+    if prop is None and (joined := [p for p, start in book.starts.items() if p != COMMON and start == month]):
+        came = eur(sum(book.total(month, p) for p in joined))
+        return f"{text}. От този месец е и {ui.listed([names[p] for p in joined])}: {came}."
+    text += "."
+    if abs(step.driver_diff) >= 1 and abs(step.driver_diff - step.diff) >= 0.01:  # иначе повтаря първото изречение
+        text += f" Най-много се промени {service_in(step.service, step.property)}: {signed(step.driver_diff)}."
+    return text
+
+
+def service_in(service: str, p: str) -> str:
+    return ui.service_name(service) + ("" if p == COMMON or prop else f" в {names[p]}")
+
+
+def flats(month: str) -> list[tuple[str, str, str]]:
+    """Сумата за всеки апартамент и с колко е различна от предишния месец."""
+    out = []
+    for p in names:
+        if not (amount := book.total(month, p)):
+            continue
+        step = insights.month_step(book, month, p)
+        note = "" if step is None else (f"колкото през {word(step.previous)}" if abs(step.diff) < 0.5 else
+                                        f"{signed(step.diff)} от {word(step.previous)}")
+        if p == COMMON:
+            note = ", ".join(ui.service_name(s).lower() for s in SERVICES
+                             if s in set(book.select(p, [month])["service"]))
+        out.append((names[p], eur(amount), note))
+    return out
+
+
+left, right = st.columns([1.12, 1], gap="large")
 with left:
-    st.title(mm.label(month, full=True).capitalize(), anchor=False)
-    ui.html(ui.meter(now["amount"].sum()) + f'<p class="b-lead">{lead()}</p>')
+    month = choose_month()
+    st.caption(standing(month))
+    now = book.select(prop, [month])
+    ui.html(ui.meter(now["amount"].sum()) + f'<p class="b-lead">{lead(month)}</p>')
+    if prop is None and len(split := flats(month)) > 1:
+        ui.html(ui.stats(split))
+    by_service = now.groupby("service")["amount"].sum().sort_values(ascending=False)
+    ui.html(ui.bars([(ui.recurring_label(s, prop, month), amount, theme.service_color(t, s))
+                     for s, amount in by_service.items()]))
+    if st.button(f"Виж сметките за {word(month)}", icon=":material/receipt_long:", key="month_open"):
+        panels.month_details(month, prop)
+
+# ---------- какво има да се плати и какво чака действие ----------
+
 with right:
-    by_service = now.groupby("service")["amount"].sum()
-    ui.html(ui.bars([(ui.recurring_label(s, prop, month), by_service[s], theme.service_color(t, s))
-                     for s in by_service.sort_values(ascending=False).index]))
+    with st.card("За плащане"):
+        panels.to_pay(docs, today, prop, book.services)
+    # Липсващите са за цялата история, независимо от избрания период
+    panels.attention(ui.missing_invoices(book, book.months, prop), coming, today, prop, book.services)
 
-# Средното е само от месеци, в които ги има всички сметки
-since = book.full_since(months, prop)
-with_data = [m for m in months if m in set(rows["month"])]
-complete = [m for m in with_data if m >= since and book.is_complete(m, prop)]
-counted = complete or with_data
-average = rows[rows["month"].isin(counted)]["amount"].sum() / len(counted)
-if not complete:
+# ---------- по месеци ----------
+
+card = st.card("Разход по месеци", caption="Кликни месец, за да видиш сметките му.")
+with card:
+    period = ui.choose_period(book, prop)
+months, whole = period.months, period.whole
+rows = book.select(prop, months)
+if rows.empty:
+    card.info("За този период няма разходи.")
+    ui.stop()
+average = insights.average(book, whole, prop)
+if not average.full:
     basis = "още няма пълен месец"
-elif since > months[0]:
-    basis = f"{mm.label(complete[0])} – {mm.label(complete[-1])}"
+elif average.months[0] > whole[0]:
+    basis = f"{mm.label(average.months[0])} – {mm.label(average.months[-1])}"
 else:
-    basis = "от 1 пълен месец" if len(complete) == 1 else f"от {len(complete)} пълни месеца"
-# Апартамент, който се е появил по средата: средното за целия период е по-ниско от месец с него
-joined = max((start for p, start in book.starts.items() if p != COMMON and prop is None), default="")
-new = [names[p] for p, start in book.starts.items() if p != COMMON and start == joined]
-if prop is None and months[0] < joined <= months[-1] and (since_joined := [m for m in counted if m >= joined]):
-    together = rows[rows["month"].isin(since_joined)]["amount"].sum() / len(since_joined)
-    basis += f", с {' и '.join(new)}: {eur(together, 0)}"
-due = [d for d in insights.upcoming(docs, today, prop) if d["service"] in set(book.rows["service"])]
-tiles = []
-if prop is None:
-    by_property = now.groupby("property")["amount"].sum()
-    tiles += [(names[p], eur(by_property[p]), mm.label(month, full=True)) for p in names if p in by_property]
-tiles += [
-    ("Общо за периода", eur(rows["amount"].sum(), 0), f"{mm.label(months[0])} – {mm.label(months[-1])}"),
-    ("Средно на месец", eur(average, 0), basis),
-]
-ahead = insights.next_year(book, store.recurring(), store.taxes(), prop, store.overrides())
-last_12 = months == mm.span(mm.add(book.months[-1], -11), book.months[-1])
-if ahead and last_12 and abs(ahead / rows["amount"].sum() - 1) > 0.02:
-    whole = f", с {' и '.join(new)} за цялата година" if prop is None and months[0] < joined else ""
-    tiles.append(("За година напред", eur(ahead, 0), f"по сегашните цени{whole}"))
-ui.html(ui.stats(tiles))
-panels.contract_warnings(today)
-panels.spike_warnings(docs, book.months, prop)
-ui.notices(book, months, prop)
-
-# ---------- графиката ----------
+    basis = "от 1 пълен месец" if len(average.months) == 1 else f"от {len(average.months)} пълни месеца"
+unpaid = len(ui.without_invoice(book, whole, prop))
+span = mm.label(whole[0]) if len(whole) == 1 else f"{mm.label(whole[0])} – {mm.label(whole[-1])}"
+tiles = [("Общо", eur(sum(book.total(m, prop) for m in whole), 0),
+          span + (f", без {ui.count(unpaid, 'фактура', 'фактури')}" if unpaid else "")),
+         ("Средно на месец", eur(average.amount, 0), basis)]
+if prop is None and (joined := insights.since_new_flat(book, whole)):
+    new, together = joined
+    tiles.append((f"Средно с {ui.listed([names[p] for p in new])}", eur(together.amount, 0),
+                  f"от {mm.label(together.months[0])} насам"))
+if period.choice == ui.LAST_12 and (ahead := insights.next_year(book, store.recurring(), store.taxes(), prop,
+                                                               store.overrides())):
+    tiles.append(("За година напред", eur(ahead, 0), "по сегашните цени"))
+with card:
+    ui.html(ui.stats(tiles))
+    row = st.container(horizontal=True, vertical_alignment="center")
+    if row.button("Как е сметнато?", icon=":material/calculate:", type="tertiary", key="explain"):
+        panels.explain(book, period, prop)
+    with row:
+        ui.notices(book, period, prop)
 
 absent = ui.without_invoice(book, months, prop)
 ghosts = [charts.Ghost(g.month, g.service, g.amount, ui.pair_name(g.property, g.service, names, prop), g.awaited)
@@ -103,8 +186,8 @@ marks: dict[str, str] = {}
 for (p, service), covered in sorted(book.covered.items()):
     start = min(covered)
     if prop in (None, p) and start > months[0]:
-        whole = start == book.starts[p]  # целият апартамент започва тогава, не само услугата
-        marks[start] = f"+ {names[p]}" if whole else marks.get(start, f"+ {ui.pair_name(p, service, names, prop)}")
+        flat = start == book.starts[p]  # целият апартамент започва тогава, не само услугата
+        marks[start] = f"+ {names[p]}" if flat else marks.get(start, f"+ {ui.pair_name(p, service, names, prop)}")
 
 data = rows.pivot_table(index="month", columns="service", values="amount", aggfunc="sum").reindex(months)
 data = data[[s for s in SERVICES if s in data]].rename(columns=SERVICES)
@@ -112,49 +195,22 @@ data["Общо"] = data.sum(axis=1)
 data.index = pd.Index([mm.label(m) for m in months], name="Месец")
 ui.chart_card(
     "Разход по месеци",
-    charts.monthly_stack(t, rows, months, ghosts=ghosts, faded=faded, marks=marks, average=average),
-    data, "monthly", caption="По месец на потребление, прогнозните фактури са изравнени по реалните отчети. "
-                             "Кликни месец, за да видиш какво е зад него.",
+    charts.monthly_stack(t, rows, months, ghosts=ghosts, faded=faded, marks=marks, average=average.amount, chosen=month),
+    data, "monthly", card=card,
     alt=f"Натрупани колони: разход по месеци от {mm.label(months[0])} до {mm.label(months[-1])}",
     on_month=lambda m: panels.month_details(m, prop), months=months)
 
-# ---------- какво липсва, какво идва и какво се плаща ----------
+# ---------- какво предстои ----------
 
-# Липсващите са за цялата история, независимо от избрания период
-all_missing = ui.missing_invoices(book, book.months, prop)
-coming = [e for e in gaps.expected(ui.get_ledger(), docs, today)
-          if prop in (None, e.property) and e.service in set(book.rows["service"])]
-left, right = st.columns([1.35, 1], gap="medium")
-with left.card("Фактури"):
-    if all_missing:
-        st.markdown(f"**{ui.count(len(all_missing), 'фактура липсва', 'фактури липсват')}**")
-        panels.missing_rows(all_missing, "overview", limit=3)
+ends = panels.contract_lines(today, prop, book.services)
+if coming or ends:
+    left, right = st.columns(2, gap="medium") if coming and ends else (st.container(),) * 2
     if coming:
-        panels.expected_table(coming, today)
-    if not all_missing and not coming:
-        st.caption("Няма липсващи фактури.")
-
-with right.card("Предстоящи плащания"):
-    if not due:
-        st.caption("Няма фактури с предстоящ срок.")
-    else:
-        st.write(f"**{eur(sum(d['to_pay_eur'] for d in due))}** по {ui.count(len(due), 'фактура', 'фактури')}")
-    with st.container(gap=None):
-        for d in due:
-            row = ui.line(f"due_{d['id']}")
-            row.html(f"<span class='b-muted'>до {d['due_date']:%d.%m}</span>", width=68)
-            name = ui.pair_name(d["property"], d["service"], names, prop)
-            if offer := d["discount"]:
-                name += (f"<br><small class='b-muted'>до {offer.until:%d.%m} е с {offer.percent}% отстъпка, "
-                         f"{eur(offer.amount)} по-малко</small>")
-            row.html(name, width="stretch")
-            row.html(f"<div class='b-r b-strong'>{eur(d['to_pay_eur'])}</div>", width="content")
-            if row.button("", key=f"paid_{d['id']}", icon=":material/check:", type="tertiary", help="Платена е"):
-                store.set_paid(d["id"], True)
-                st.rerun()
-        if prop in (None, COMMON) and "phone" in book.services:
-            panels.phone_line(today)
-    panels.contract_lines(today, prop)
+        with left.card("Следващи фактури"):
+            panels.expected_table(coming, today, "Кога се чака")
+    if ends:
+        with right.card("Договори"):
+            ui.html(ends)
 
 # ---------- спрямо миналата година ----------
 
@@ -165,23 +221,24 @@ if len(by_year) > 1:
     if len(same := compare.dropna()):  # едната година е с повече месеци, затова се събират само общите
         compare.loc["Общо" if len(same) == 12 else f"Общо, {len(same)} мес."] = same.sum()
     compare.index.name = "Месец"
-    newest = max(by_year)  # нов апартамент през последната година: линията скача от него, а не от цените
+    last = max(by_year)  # нов апартамент през последната година: линията скача от него, а не от цените
     joins = {start: f"+ {names[p]}" for p, start in book.starts.items()
-             if prop is None and p != COMMON and f"{newest}-01" < start <= f"{newest}-12"}
+             if prop is None and p != COMMON and f"{last}-01" < start <= f"{last}-12"}
     ui.chart_card("Година срещу година", charts.years(t, by_year, marks=joins), compare, "years",
                   caption="Само месеци, за които ги има всички сметки. За една услуга избери я от филтъра горе.",
                   alt="Разход по месеци от януари до декември, по една линия за всяка година")
 
-changes = insights.year_over_year(book, months[-12:], prop)
+changes = insights.year_over_year(book, whole[-12:], prop)
 if changes:
-    with st.card("Спрямо същите месеци година по-рано"):
+    with st.card("Спрямо същите месеци година по-рано", caption="„От потребление“ е разликата в количеството по "
+                 "миналогодишната цена, а „от цена“ е останалото."):
         top = changes[0]
         if abs(top.diff) >= 5:
             cause = "по-голямо потребление" if top.from_usage > 0 else "по-малко потребление"
             if abs(top.from_price) > abs(top.from_usage):
                 cause = "по-висока цена" if top.from_price > 0 else "по-ниска цена"
-            text = (f"Най-много се промени {ui.service_name(top.service)}{where(top.property)}: "
-                    f"**{signed(top.diff)}**, главно заради {cause}.")
+            text = (f"Най-много се промени {service_in(top.service, top.property)}: **{signed(top.diff)}**, главно заради "
+                    f"{cause}.")
             if top.service == "heating" and (split := insights.heating_split(docs, top)):
                 text += f" От тях {signed(split[0])} са за топла вода и {signed(split[1])} за отопление."
             st.write(text)

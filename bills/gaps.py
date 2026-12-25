@@ -14,6 +14,7 @@ from .config import METERED, PROVIDERS, UNITS
 from .ledger import ACTIVE_MONTHS, Ledger, Pair
 from .pdf import INVOICE
 
+USUAL_DELAY = 3    # датата е приблизителна: до толкова дни след нея е излязла почти всяка фактура
 GRACE_DAYS = 7     # толкова може да закъснее фактура, преди да се смята за липсваща
 UNDATED_GRACE = 15  # същото за парното: датата му е последният ден на месеца, а излиза по-късно
 RECENT = 6         # от колко последни фактури се съди кога идва следващата
@@ -159,6 +160,7 @@ class Expected:
     about: date
     late: bool
     later: bool = False  # датата е краят на самия период, тоест излиза някъде след нея
+    out: bool = False    # би трябвало вече да е излязла: време е да се качи
 
 
 def expected(book: Ledger, docs: list[dict], today: date) -> list[Expected]:
@@ -180,7 +182,8 @@ def expected(book: Ledger, docs: list[dict], today: date) -> list[Expected]:
             month, about = mm.of(end - timedelta(days=10)), end + lag
             late = today > about + grace
             if absent := month not in book.covered.get(pair, ()):
-                out.append(Expected(*pair, month, about, late=late, later=not lag))
+                usually = today >= about + timedelta(days=USUAL_DELAY)
+                out.append(Expected(*pair, month, about, late=late, later=not lag, out=late or (usually and bool(lag))))
             if about >= today or (absent and not late):
                 break
     order = {s: i for i, s in enumerate(METERED)}

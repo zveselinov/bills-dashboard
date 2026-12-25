@@ -1,4 +1,4 @@
-"""Данъци: сумите по обекти и години, с общото под тях."""
+"""Данъци: сумите по обекти и години, а под тях всичко записано, обобщено по години."""
 from datetime import date
 from html import escape
 
@@ -7,7 +7,7 @@ import streamlit as st
 from bills import forms, theme, ui
 from bills.config import COMMON
 from bills.ledger import tax_amount, tax_years
-from bills.ui import eur, num, parse_amount
+from bills.ui import eur, num, parse_amount, signed
 
 t, store, today = theme.tokens(), ui.store(), date.today()
 names, items, starts = store.properties(), store.taxes(), ui.get_ledger().starts
@@ -76,8 +76,9 @@ YEAR = 110 if not phone else 84 if len(years) <= SHOWN else 62  # ширина �
 EDIT = 28 if phone else 36                                      # и на молива
 
 card = st.card("Суми по обекти")
-card.caption(f"Пиши направо в полетата. Щом попълниш {every[-1]}, се добавя и {every[-1] + 1}. Сивата сума още не е "
-             "въведена и е от най-близката година.")
+after = every[-1] + 1
+card.caption(f"Пиши в полетата и натисни „Запази“. {after} се добавя сама, щом попълниш {after - 1} (0, ако няма данък), "
+             f"най-късно на 1 януари {after}. Сивите суми още не са въведени и са от най-близката година.")
 if card.header_extras.button("Добави обект", icon=":material/add:"):
     forms.edit_tax()
 
@@ -144,3 +145,37 @@ with card, st.container(gap=None, key="taxes_table"):
 if items:
     with card:
         forms.save_bar("taxes", changes, texts, wrong, store.set_taxes)
+
+# ---------- записаното, по години ----------
+
+def recorded(year: int, among: list[dict], p: str | None = None) -> str:
+    """Сборът на въведеното за годината; празно, ако няма нищо."""
+    known = [i["amounts"][year] for i in among if year in i["amounts"] and p in (None, i["property"])]
+    return num(sum(known)) if known else ""
+
+
+def by_year(years: list[int], flats: list[str]) -> list[list[str]]:
+    """Ред за всяка година: за всеки апартамент, общо, на месец и разликата за обектите, които са в двете години."""
+    body = []
+    for year in years:
+        mine = [i for i in items if year in i["amounts"]]
+        both = [i["amounts"][year] - i["amounts"][year - 1] for i in mine if year - 1 in i["amounts"]]
+        change = signed(sum(both), unit="").strip() if both else ""
+        some = f"{len(mine)} от {len(items)}{'' if phone else ' обекта'}" if len(mine) < len(items) else ""
+        whole = f"<b>{recorded(year, mine)}</b>"
+        body.append([f"<b>{year}</b><br><small class='b-muted'>{some}</small>" if some else f"<b>{year}</b>",
+                     *(recorded(year, mine, p) for p in flats)] + (
+            [f"{whole}<br><small class='b-muted'>{change}</small>"] if phone else
+            [whole, num(sum(i["amounts"][year] for i in mine) / 12), change]))
+    if len(years) > 1:
+        sums = [sum(sum(i["amounts"].values()) for i in items if i["property"] == p) for p in flats]
+        body.append(["Общо", *map(num, sums), num(sum(sums)), *([] if phone else ["", ""])])
+    return body
+
+
+if saved_ones := sorted({y for i in items for y in i["amounts"]}, reverse=True):
+    flats = [p for p in names if any(i["amounts"] for i in items if i["property"] == p)]
+    with st.card("По години", caption="Записаното в базата, в евро. Разликата с предната година е само за обектите, които "
+                 "са въведени и в двете."):
+        ui.html(ui.table(["", *(names[p] for p in flats), "Общо", *([] if phone else ["На месец", "Разлика"])],
+                         by_year(saved_ones, flats), total=len(saved_ones) > 1, tight=True))

@@ -93,6 +93,32 @@ def test_free_month_is_shown_as_zero():
     assert out["2026-03"].amount == 0 and out["2026-02"].amount == 10
 
 
+@pytest.mark.parametrize("signed, first, counted", [
+    (D(2026, 10, 28), "2026-11", "2026-11"),   # първият интернет в новото жилище: октомври е без него
+    (D(2026, 12, 20), "2027-01", "2027-01"),
+    (D(2026, 5, 14), "2026-06", "2026-06"),    # започнал е преди първата фактура за ток
+    (D(2027, 4, 1), "2026-12", "2026-10"),     # следващ договор: и дотогава го е имало, а годините преди него не се пишат
+    (None, "2026-10", "2026-10")])
+def test_first_contract_in_a_new_flat_is_the_beginning(signed, first, counted):
+    """„Плащах толкова и преди това“ не може да е вярно за месеците, преди в новото жилище изобщо да има интернет."""
+    where, flat = ("internet", "ovcha_kupel"), "2026-10"
+    valid = contracts.first_bill(signed) if signed and signed < D(2027, 1, 1) else "2026-12"
+    price = [{**NET[0], "property": "ovcha_kupel", "valid_from": valid, "backfill": 1}]
+    mine = [contract(signed, D(2028, 3, 31), "Vivacom", where)] if signed else []
+    out = payments.history(*where, price, {}, None, mine, flat, D(2027, 1, 31))
+    assert min(out) == first
+    months = mm.span("2026-01", "2027-01")
+    rows = ledger._recurring(price, {}, months, {"ovcha_kupel": flat}, mine)
+    assert rows[0]["month"] == counted
+    assert [r["month"] for r in rows if r["month"] >= first] == [m for m in out if m in months]  # на двете места е еднакво
+
+
+def test_older_flat_had_the_service_before_its_first_known_contract():
+    mine = [contract(D(2026, 3, 9), D(2027, 3, 8), "Vivacom", ("internet", "lyulin"))]
+    assert contracts.service_start(mine, "internet", "lyulin", "2023-05") == "2023-05"
+    assert contracts.service_start(mine, "internet", "lyulin", "2026-01") == "2026-03"
+
+
 # ---------- месеците до края на договора ----------
 
 def ahead(out):
@@ -304,14 +330,34 @@ def test_start_follows_from_the_end(months):
         assert contracts.term(signed, expires) == months
 
 
-@pytest.mark.parametrize("signed, following", [
-    (D(2027, 4, 16), True), (D(2027, 4, 1), True), (D(2029, 1, 1), True),    # от деня след края, малко по-рано, след време
-    (D(2025, 4, 16), False), (D(2025, 6, 1), False), (D(2026, 4, 16), False)])
-def test_correction_is_told_from_the_next_contract(signed, following):
-    assert contracts.is_next(CONTRACT, signed) == following
-    assert contracts.is_next(contract(None, D(2027, 4, 15)), signed) == following
-    assert not contracts.is_next(contract(D(2025, 4, 16), None), signed)
-    assert not contracts.is_next(contract(signed, signed + timedelta(days=20)), signed)  # кратък договор, без промяна
+@pytest.mark.parametrize("signed, expires, since", [
+    (D(2027, 4, 16), D(2029, 4, 15), D(2027, 4, 16)),   # от деня след края
+    (D(2027, 4, 1), None, D(2027, 4, 1)),               # малко по-рано, и е без срок
+    (D(2029, 1, 1), D(2030, 12, 31), D(2029, 1, 1)),    # след време
+    (D(2025, 4, 16), D(2028, 4, 15), D(2027, 4, 16)),   # само краят е преместен: подновен е от деня след стария
+    (D(2025, 4, 16), D(2027, 4, 30), None),             # краят е поправен с дни
+    (D(2025, 4, 16), D(2026, 4, 15), None), (D(2025, 4, 16), None, None),  # станал е безсрочен
+    (D(2025, 6, 1), D(2027, 5, 31), None), (D(2026, 4, 16), D(2028, 4, 15), None), (None, D(2027, 4, 15), None)])
+def test_correction_is_told_from_the_next_contract(signed, expires, since):
+    assert contracts.renewed_from(CONTRACT, signed, expires) == since
+    assert contracts.renewed_from(contract(D(2025, 4, 16), None), signed, expires) is None  # безсрочният няма край
+
+
+def test_contract_saved_without_a_change_is_not_the_next_one():
+    for signed, days in ((D(2025, 4, 16), 20), (D(2025, 4, 16), 364), (None, 0)):
+        mine = contract(signed, (signed or D(2027, 4, 15)) + timedelta(days=days))
+        assert contracts.renewed_from(mine, mine["signed"], mine["expires"]) is None
+    unknown = contract(None, D(2027, 4, 15))
+    assert contracts.renewed_from(unknown, None, D(2028, 4, 15)) == D(2027, 4, 16)
+    assert contracts.renewed_from(unknown, D(2025, 4, 16), D(2027, 4, 15)) is None  # само се допълва началото
+
+
+@pytest.mark.parametrize("signed, expires, text", [
+    (D(2025, 4, 16), D(2027, 4, 15), "24 месеца"), (D(2026, 10, 15), D(2027, 4, 20), "6 месеца и 6 дни"),
+    (D(2026, 1, 1), D(2026, 1, 31), "1 месец"), (D(2026, 1, 1), D(2026, 2, 1), "1 месец и 1 ден"),
+    (D(2026, 1, 1), D(2026, 1, 20), "20 дни")])
+def test_length_is_exact(signed, expires, text):
+    assert contracts.length(signed, expires) == text
 
 
 @pytest.mark.parametrize("months, asked", [

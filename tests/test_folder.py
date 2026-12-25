@@ -134,7 +134,7 @@ def test_reading_again_keeps_the_choices(store, folder, put):
     store.set_paid(doc["id"], True)
     assert [r.status for r in ingest.read_again(store, root=folder)] == ["known"]
     doc = store.documents()[0]
-    assert (doc["property"], doc["paid"]) == ("ovcha_kupel", 1)
+    assert (doc["property"], doc["paid_on"]) == ("ovcha_kupel", date.today())
     assert seen(ingest.scan(store, root=folder)) == [("друго.pdf", "error")]  # непознатите получават втори шанс
 
 

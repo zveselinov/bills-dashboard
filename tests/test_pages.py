@@ -2,6 +2,7 @@
 import io
 import json
 import os
+import re
 import shutil
 import time
 from datetime import date, timedelta
@@ -9,6 +10,7 @@ from pathlib import Path
 
 import factory as f
 import pytest
+import time_machine
 from streamlit.testing.v1 import AppTest
 
 from bills import config, contracts, forms, ingest, library, ui
@@ -109,6 +111,15 @@ def test_consumption_is_per_month_and_says_which_flat_it_is_for(with_invoices):
     assert "Общо за 2 месеца<b>2 m³</b>" in cards(app)["По месеци, m³"]
 
 
+def test_every_service_has_its_own_twelve_months(with_invoices):
+    """Водата за декември идва преди тока. И двете са за 12 месеца, всяка до последната си фактура."""
+    ingest.ingest_many(Store(), [("вода.pdf", NEXT_WATER.encode())])
+    shown = cards(open_page("views/usage.py", apartment="Люлин"))
+    water, power = shown["По месеци, m³"], shown["По месеци, kWh"]
+    assert "Декември 2026<b>7 m³</b>" in water and "Общо за 12 месеца<b>73 m³</b>" in water
+    assert "Ноември 2026<b>150 kWh</b>" in power and "Общо за 12 месеца<b>1 800 kWh</b>" in power
+
+
 def test_last_invoice_is_shown_next_to_the_chart(with_invoices):
     """Показанията от фактурата: с тях числото от графиката се сверява на място."""
     shown = cards(open_page("views/usage.py", apartment="Люлин", period="2026"))
@@ -162,8 +173,11 @@ def test_choice_of_flat_follows_to_the_next_page(with_invoices):
 
 
 def test_new_flat_is_not_mistaken_for_a_price_rise(with_invoices):
-    shown = html(open_page(PAGES[0]))
-    assert "от 12 пълни месеца, с Овча купел:" in shown and "с Овча купел за цялата година" in shown
+    app = open_page(PAGES[0])
+    shown = cards(app)["Разход по месеци"]
+    assert "<small>от 12 пълни месеца" in shown and "Средно с Овча купел<b>" in shown and "от окт 26 насам" in shown
+    app.button(key="month_back").click().run()  # октомври: месецът, в който идва
+    assert app.title[0].value == "Октомври 2026" and "повече от септември. От този месец е и Овча купел:" in html(app)
 
 
 def test_unusual_consumption_is_on_the_dashboard(with_invoices):
@@ -171,15 +185,77 @@ def test_unusual_consumption_is_on_the_dashboard(with_invoices):
         "0100000099", date(2026, 12, 1), date(2026, 12, 31), 31, issued=date(2026, 12, 31), due=date(2027, 1, 20),
         meters=[("10000001", date(2026, 12, 1), 168, "реален", date(2026, 12, 31), 199, "реален")]).encode())])
     app = open_page(PAGES[0])
-    (warning,) = [w.value.replace(ui.NBSP, " ") for w in app.warning if "обикновено" in w.value]
+    (warning,) = [m.value.replace(ui.NBSP, " ") for m in app.markdown if "обикновено" in m.value]
     assert "Вода, Люлин" in warning and "през декември 2026 са 31 m³, а обикновено са около 6,1 m³" in warning
 
 
 def test_overview_tells_what_is_missing(with_invoices):
     app = open_page(PAGES[0], period="2026")
     assert app.title[0].value == "Ноември 2026"
-    assert any("Вода, Люлин за февруари 2026" in c.value for c in app.caption)
-    assert any("непознат адрес" in w.value for w in app.warning)
+    assert any("Липсва фактура: Вода, Люлин за февруари 2026" in c.value for c in app.caption)
+    assert "1 фактура е за непознат адрес и не влиза в сметките" in markdown(app)
+
+
+def captions(app: AppTest) -> str:
+    return " ".join(c.value for c in app.caption).replace(ui.NBSP, " ")
+
+
+def test_months_are_browsed_with_the_arrows(with_invoices):
+    """Горе е последният месец с всички сметки. Стрелките го сменят, а графиката и плащанията остават."""
+    app = open_page(PAGES[0])
+    assert app.title[0].value == "Ноември 2026" and "Последният месец с всички сметки." in captions(app)
+    assert app.button(key="month_next").disabled and not [b for b in app.button if b.key == "month_newest"]
+    november, due = total_of(app), len([b for b in app.button if str(b.key).startswith("paid_")])
+    for _ in range(9):
+        app.button(key="month_back").click().run()
+    assert app.title[0].value == "Февруари 2026" and "Липсва водата в Люлин, около 12,60 €." in captions(app)
+    assert total_of(app) != november and len([b for b in app.button if str(b.key).startswith("paid_")]) == due
+    app.button(key="month_newest").click().run()
+    assert app.title[0].value == "Ноември 2026" and total_of(app) == november
+    while not app.button(key="month_back").disabled:
+        app.button(key="month_back").click().run()
+    assert app.title[0].value == "Юни 2025" and not app.exception
+    app.get("button_group")[0].set_value("Овча купел").run()  # там юни 2025 го няма
+    assert app.title[0].value == "Ноември 2026"
+
+
+def test_month_that_is_still_filling_up(with_invoices):
+    """Дошла е само водата за декември: горе остава ноември, сборовете също, а с „›“ се вижда какво има дотук."""
+    was = cards(open_page(PAGES[0]))["Разход по месеци"].split("За година напред")[0]
+    ingest.ingest_many(Store(), [("вода.pdf", NEXT_WATER.encode())])
+    app = open_page(PAGES[0])
+    assert app.title[0].value == "Ноември 2026"
+    assert "За декември още се чакат" in captions(app)
+    assert "Декември 2026 още не е пълен и не е в сборовете." in captions(app)
+    assert cards(app)["Разход по месеци"].split("За година напред")[0] == was
+    app.button(key="month_next").click().run()
+    assert app.title[0].value == "Декември 2026" and "Още се чакат" in captions(app)
+    assert "повече от" not in html(app) and "по-малко от" not in html(app)  # няма с какво да се сравни
+
+
+def test_newest_month_says_when_the_next_bill_comes(with_invoices):
+    """А когато датата вече е минала, „се чака…“ не е вярно: още няма нито една."""
+    for today, text in (("2026-12-05T12:00:00+00:00", "За декември първата се чака след 25.12."),
+                        ("2027-01-20T12:00:00+00:00", "За декември още няма нито една.")):
+        with time_machine.travel(today):
+            assert f"Последният месец с всички сметки. {text}" in captions(open_page(PAGES[0]))
+
+
+def test_every_total_can_be_checked(with_invoices):
+    """„Как е сметнато“: числата в прозореца са същите като на картата, а редовете се събират до прогнозата."""
+    app = open_page(PAGES[0])
+    card = cards(app)["Разход по месеци"]
+    app.button(key="explain").click().run()
+    assert not app.exception
+    window = " ".join(h.proto.body for h in app.get("html")).replace(ui.NBSP, " ").split("<b>Общо</b>")[-1]
+    amounts = [ui.parse_amount(x) for x in re.findall(r"<td>(?:<b>)?([\d ]+,\d\d) €", window)]
+    assert sum(amounts[:-1]) == pytest.approx(amounts[-1], abs=0.05)
+    ahead = re.search(r"За година напред<b>([\d ]+) €</b>", card)[1]
+    assert round(amounts[-1]) == ui.parse_amount(ahead)
+    assert " : 12 месеца" in window and "12 × 10,00 €" in window and "преизчислено за 12" in window
+    app = open_page(PAGES[0], period="2025")
+    app.button(key="explain").click().run()
+    assert not app.exception and "преизчислено" not in html(app)  # прогнозата не е за минала година
 
 
 @pytest.mark.parametrize("apartment", [None, "lyulin", "ovcha_kupel"])
@@ -239,12 +315,35 @@ def test_new_flat_from_unknown_address(with_invoices):
     assert {a["property"] for a in Store().accounts()} == {"lyulin", "ovcha_kupel"}
 
 
-def test_paid_invoice_leaves_the_list(with_invoices):
+def test_paid_invoice_leaves_the_list_and_can_be_returned(with_invoices):
     app = open_page(PAGES[0])
-    paid = [b for b in app.button if str(b.key).startswith("paid_")]
-    paid[0].click().run()
-    assert not app.exception
-    assert len([b for b in app.button if str(b.key).startswith("paid_")]) == len(paid) - 1
+
+    def unpaid() -> list[str]:
+        return [b.key for b in app.button if str(b.key).startswith("paid_")]
+    before = unpaid()
+    app.button(key=before[0]).click().run()
+    assert not app.exception and sorted(unpaid()) == sorted(before[1:]) and "Платена: " in html(app)
+    app.button(key="undo_paid").click().run()
+    assert not app.exception and unpaid() == before and "Платена: " not in html(app)
+
+
+@pytest.mark.parametrize("day, told", [
+    ("2027-01-08", None), ("2027-01-12", None),  # датата е приблизителна: два дни след нея още не е повод за тревога
+    ("2027-01-13", "вече трябва да е излязла, около 10.01"), ("2027-01-20", "закъснява, чакахме я")])
+def test_invoice_that_should_be_out_is_asked_for(home, as_text, day, told):
+    """Фактурите не идват сами: таблото казва коя вече е излязла и води до качването."""
+    texts = [f.electrohold(f"04000000{i}", *mm.bounds(m), issued=mm.bounds(m)[1] + timedelta(days=10), due=date(2027, 2, 1))
+             for i, m in enumerate(mm.span("2026-08", "2026-11"), 10)]
+    texts += [f.voda(f"01000000{i}", *mm.bounds(m), 6, issued=mm.bounds(m)[1], due=date(2027, 2, 1))
+              for i, m in enumerate(mm.span("2026-08", "2026-12"), 10)]  # водата за декември вече е тук
+    ingest.ingest_many(Store(), [(f"{i}.pdf", t.encode()) for i, t in enumerate(texts)])
+    with time_machine.travel(f"{day}T12:00:00+00:00", tick=True):
+        app = open_page(PAGES[0])
+    rows = [m.value for m in app.markdown if "фактурата за декември 2026" in m.value]
+    assert ("Иска внимание" in cards(app)) == bool(told) == bool(rows)
+    assert ("всеки момент" in cards(app)["Следващи фактури"]) == (day == "2027-01-12")
+    assert not told or ("**Ток, Люлин**" in rows[0] and told in rows[0] and len(rows) == 1)
+    assert "липсва фактура" not in cards(app).get("Иска внимание", "")  # за същата фактура стига един ред
 
 
 # ---------- папката с фактурите ----------
@@ -482,7 +581,7 @@ def markdown(app: AppTest) -> str:
 
 
 def test_first_contract_from_the_window(with_invoices):
-    """Пише се краят, както е в договора. Началото следва от срока и само се показва."""
+    """Пише се краят, както е в договора. Началото се смята от срока, вижда се и може да се поправи."""
     app = open_page("views/phone.py")
     app.button(key="contract_new_phone_common").click().run()
     key = "phone_common_new"
@@ -491,16 +590,17 @@ def test_first_contract_from_the_window(with_invoices):
     app.selectbox(key=f"operator_{key}").set_value("A1").run()
     app.button(key=f"save_{key}").click().run()
     assert [e.value for e in app.error] == ["Напиши края на договора или избери „без срок“."]
-    assert not [d for d in app.date_input if d.key == f"signed_{key}"]
     app.date_input(key=f"expires_{key}").set_value(date(2028, 3, 31)).run()
-    assert "От 01.04.2026 до **31 март 2028, петък**" in markdown(app)
-    app.button_group(key=f"term_{key}").set_value("12").run()
-    assert "От 01.04.2027 до **31 март 2028, петък**" in markdown(app)
-    app.button_group(key=f"term_{key}").set_value("other").run()
+    assert app.date_input(key=f"signed_{key}").value == date(2026, 4, 1) and "Началото е сметнато" in captions(app)
+    assert "24 месеца, до **31 март 2028, петък**" in markdown(app)
+    app.button_group(key=f"term_{key}").set_value(12).run()
+    assert app.date_input(key=f"signed_{key}").value == date(2027, 4, 1)
+    assert "12 месеца, до **31 март 2028, петък**" in markdown(app) and "април 2027 – март 2028" in captions(app)
     app.date_input(key=f"signed_{key}").set_value(date(2028, 5, 1)).run()
     app.button(key=f"save_{key}").click().run()
-    assert "преди да е започнал" in app.error[0].value and Store().contracts() == []
-    app.button_group(key=f"term_{key}").set_value("24").run()
+    assert "Краят е преди началото" in app.error[0].value and Store().contracts() == []
+    app.date_input(key=f"signed_{key}").set_value(date(2026, 4, 1)).run()
+    assert app.button_group(key=f"term_{key}").value == 24 and "Началото е сметнато" not in captions(app)
     app.text_input(key=f"price_{key}").set_value("десет").run()
     app.button(key=f"save_{key}").click().run()
     assert "„десет“ не е сума" in app.error[0].value and Store().contracts() == []
@@ -511,34 +611,87 @@ def test_first_contract_from_the_window(with_invoices):
     assert prices(PHONE) == [(10.0, "month", None, "2026-01")]  # цената не е сменяна
 
 
-def test_term_and_end_follow_each_other(with_invoices):
-    """Краят, който апът предлага, върви със срока. Написаният от човек не се пипа, а „без срок“ го изтрива."""
+def contract_window(app: AppTest, key: str):
+    """(начало, край, срок) в отворения прозорец; None: още не е избрано."""
+    return (app.date_input(key=f"signed_{key}").value, app.date_input(key=f"expires_{key}").value,
+            app.button_group(key=f"term_{key}").value)
+
+
+def test_both_dates_are_edited(with_invoices):
+    """„Не мога да поправям договора от кога до кога“: пишат се и двете, а написаната не мърда заради другата."""
+    Store().save_contract(*OVCHA, "Vivacom", date(2026, 5, 14), date(2027, 5, 13))
+    Store().set_tariff(*OVCHA, 60.0, "year", "2026-06", 50)
+    app = open_page("views/internet.py")
+    app.button(key="contract_fix_internet_ovcha_kupel").click().run()
+    key = f"internet_ovcha_kupel_{Store().contracts()[0]['id']}"
+    assert contract_window(app, key) == (date(2026, 5, 14), date(2027, 5, 13), 12)
+    assert "юни 2026 – май 2027. Първата фактура за апартамента е чак за октомври 2026" in captions(app)
+    app.date_input(key=f"signed_{key}").set_value(date(2026, 10, 15)).run()
+    assert contract_window(app, key) == (date(2026, 10, 15), date(2027, 5, 13), None)
+    assert "6 месеца и 29 дни, до **13 май 2027, четвъртък**" in markdown(app)
+    app.button(key=f"save_{key}").click().run()
+    (mine,) = Store().contracts()
+    assert not app.exception and (mine["signed"], mine["expires"]) == (date(2026, 10, 15), date(2027, 5, 13))
+    assert "за 6 месеца и 29 дни" in cards(app)["Овча купел"] and "от 15.10.2026" in cards(app)["Овча купел"]
+    app.button(key="contract_fix_internet_ovcha_kupel").click().run()
+    app.date_input(key=f"expires_{key}").set_value(date(2027, 10, 14)).run()
+    assert contract_window(app, key) == (date(2026, 10, 15), date(2027, 10, 14), 12)
+    app.date_input(key=f"signed_{key}").set_value(None).run()
+    assert contract_window(app, key) == (None, date(2027, 10, 14), None)
+    assert "Месеците по него са до октомври 2027." in captions(app)
+    app.button_group(key=f"term_{key}").set_value(24).run()  # само краят се знае: бутонът смята началото
+    assert contract_window(app, key) == (date(2025, 10, 15), date(2027, 10, 14), 24)
+
+
+def test_dates_of_a_new_contract_follow_each_other(with_invoices):
+    """Новият започва в деня след стария, за същия срок. Предложената дата върви с другата, а написаната остава."""
     end = mm.bounds(mm.add(THIS_MONTH, 1))[1]
+    starts, key = end + timedelta(days=1), "phone_common_new"
     Store().save_contract(*PHONE, "Yettel", contracts.start_before(end, 24), end)
     app = open_page("views/phone.py")
     app.button(key="contract_new_phone_common").click().run()
-    ends, term = (lambda: app.date_input(key="expires_phone_common_new")), "term_phone_common_new"
     for months in (24, 12, 24):
-        app.button_group(key=term).set_value(str(months)).run()
-        assert ends().value == contracts.end_after(end + timedelta(days=1), months)
-    ends().set_value(date(2030, 6, 15)).run()
-    app.button_group(key=term).set_value("12").run()
-    assert ends().value == date(2030, 6, 15) and "От 16.06.2029 до" in markdown(app)
-    app.button_group(key=term).set_value("open").run()
-    assert ends().value is None
-    ends().set_value(date(2030, 6, 15)).run()  # написан край значи, че има срок
-    assert app.button_group(key=term).value == "24" and not app.exception
+        app.button_group(key=f"term_{key}").set_value(months).run()
+        assert contract_window(app, key) == (starts, contracts.end_after(starts, months), months)
+    later = starts + timedelta(days=9)
+    app.date_input(key=f"signed_{key}").set_value(later).run()
+    assert contract_window(app, key) == (later, contracts.end_after(later, 24), 24)  # краят само е предложен
+    app.date_input(key=f"expires_{key}").set_value(date(2030, 6, 15)).run()
+    app.date_input(key=f"signed_{key}").set_value(starts).run()
+    assert contract_window(app, key) == (starts, date(2030, 6, 15), None)  # написаният край не мърда
+    app.button_group(key=f"term_{key}").set_value(0).run()
+    assert contract_window(app, key) == (starts, None, 0)
+    assert f"Месеците по него са от {mm.label(contracts.first_bill(starts), full=True)} нататък." in captions(app)
+    app.date_input(key=f"signed_{key}").set_value(later).run()
+    assert contract_window(app, key) == (later, None, 0)  # „без срок“ остава без срок
+    app.date_input(key=f"expires_{key}").set_value(contracts.end_after(later, 12)).run()
+    assert contract_window(app, key)[2] == 12 and not app.exception
+
+
+def test_empty_dates_are_filled_from_the_term(with_invoices):
+    """Първи договор: коя да е от двете дати стига, а изтритата взима със себе си сметнатата от нея."""
+    app, key = open_page("views/internet.py"), "internet_lyulin_new"
+    app.button(key="contract_new_internet_lyulin").click().run()
+    assert contract_window(app, key) == (None, None, 12)
+    app.date_input(key=f"signed_{key}").set_value(date(2026, 3, 9)).run()
+    assert contract_window(app, key) == (date(2026, 3, 9), date(2027, 3, 8), 12)
+    app.date_input(key=f"signed_{key}").set_value(None).run()
+    assert contract_window(app, key) == (None, None, None)
+    app.date_input(key=f"expires_{key}").set_value(date(2027, 3, 8)).run()
+    assert contract_window(app, key) == (date(2026, 3, 9), date(2027, 3, 8), 12) and "Началото е сметнато" in captions(app)
+    app.button_group(key=f"term_{key}").set_value(0).run()
+    assert contract_window(app, key) == (None, None, 0)  # началото беше сметнато от края, който вече го няма
 
 
 def test_end_is_added_to_a_contract_without_one(with_invoices):
-    """„Без срок“, защото краят не се е знаел: пише се направо, а началото и месеците идват сами."""
+    """„Без срок“, защото краят не се е знаел: пише се направо, а началото се смята, но личи, че е сметнато."""
     Store().save_contract(*OVCHA, "Vivacom")
     app = open_page("views/internet.py")
     app.button(key="contract_fix_internet_ovcha_kupel").click().run()
     key = f"internet_ovcha_kupel_{Store().contracts()[0]['id']}"
-    assert app.button_group(key=f"term_{key}").value == "open"
+    assert contract_window(app, key) == (None, None, 0)
     app.date_input(key=f"expires_{key}").set_value(date(2027, 9, 30)).run()
-    assert app.button_group(key=f"term_{key}").value == "12"
+    assert contract_window(app, key) == (date(2026, 10, 1), date(2027, 9, 30), 12) and "Началото е сметнато" in captions(app)
     app.button(key=f"save_{key}").click().run()
     (mine,) = Store().contracts()
     assert not app.exception and (mine["signed"], mine["expires"]) == (date(2026, 10, 1), date(2027, 9, 30))
@@ -588,22 +741,26 @@ def test_operators_are_managed_from_their_card(with_invoices):
     assert not app.exception and Store().operators() == ["A1", "Vivacom", "Yettel", "Булсатком"]
 
 
-@pytest.mark.parametrize("keep", [True, False])
-def test_end_moved_by_a_whole_term_is_the_next_contract(with_invoices, keep):
-    """Подновен договор, въведен с „Поправи“: досегашният не бива да изчезне заедно с годините си."""
-    Store().save_contract(*PHONE, "Yettel", date(2025, 4, 16), date(2027, 4, 15))
+@pytest.mark.parametrize("left, renewed", [(40, True), (400, False)])
+@pytest.mark.parametrize("agree", [True, False])
+def test_end_moved_ahead_can_be_a_renewal(with_invoices, left, renewed, agree):
+    """Подновен договор, въведен с „Поправи“: досегашният може да остане. Малко преди края му това е по-вероятното."""
+    end = date.today() + timedelta(days=left)
+    began, longer = contracts.start_before(end, 24), contracts.end_after(end + timedelta(days=1), 12)
+    Store().save_contract(*PHONE, "Yettel", began, end)
     app = open_page("views/phone.py")
     was = months_shown(app, PHONE)
     app.button(key="contract_fix_phone_common").click().run()
     key = f"phone_common_{Store().contracts()[0]['id']}"
     assert not [c for c in app.checkbox if c.key == f"keep_{key}"]
-    app.date_input(key=f"expires_{key}").set_value(date(2029, 4, 15)).run()
-    if not keep:
-        app.checkbox(key=f"keep_{key}").uncheck().run()
+    app.date_input(key=f"expires_{key}").set_value(longer).run()
+    assert app.checkbox(key=f"keep_{key}").value == renewed
+    if not agree:
+        app.checkbox(key=f"keep_{key}").set_value(not renewed).run()
     app.button(key=f"save_{key}").click().run()
-    both = [(date(2025, 4, 16), date(2027, 4, 15)), (date(2027, 4, 16), date(2029, 4, 15))]
-    assert not app.exception and [(c["signed"], c["expires"]) for c in Store().contracts()] == both[0 if keep else 1:]
-    assert max(months_shown(app, PHONE)) == "2029-04" and (not keep or min(months_shown(app, PHONE)) == min(was))
+    both = [(began, end), (end + timedelta(days=1), longer)] if renewed == agree else [(began, longer)]
+    assert not app.exception and [(c["signed"], c["expires"]) for c in Store().contracts()] == both
+    assert max(months_shown(app, PHONE)) == contracts.last_bill(longer) and min(months_shown(app, PHONE)) == min(was)
 
 
 def test_contract_is_corrected_and_deleted_with_its_price(with_invoices):
@@ -615,13 +772,13 @@ def test_contract_is_corrected_and_deleted_with_its_price(with_invoices):
     store.set_tariff(*PHONE, 14.0, "month", contracts.first_bill(starts))
     old, new = store.contracts()
     app = open_page("views/phone.py")
-    app.button(key="contract_fix_phone_common").click().run()  # сегашният не е за 12 или 24 месеца: има и начало
+    app.button(key="contract_fix_phone_common").click().run()  # сегашният не е за 12 или 24 месеца
     key = f"phone_common_{old['id']}"
-    assert (app.date_input(key=f"signed_{key}").value, app.date_input(key=f"expires_{key}").value) == (old["signed"], end)
+    assert contract_window(app, key) == (old["signed"], end, None)
     app.button(key=f"save_{key}").click().run()
     assert store.contracts() == [old, new]  # отворен и записан без промяна си остава същият
     app.button(key="contract_fix_phone_common").click().run()
-    app.button_group(key=f"term_{key}").set_value("open").run()
+    app.button_group(key=f"term_{key}").set_value(0).run()
     app.button(key=f"save_{key}").click().run()
     assert not app.exception and store.contracts()[0] == {**old, "expires": None}
     app.button(key=f"contract_edit_{new['id']}").click().run()  # следващият е в „Всички договори“
@@ -665,9 +822,15 @@ def test_contract_that_ends_soon_is_on_the_dashboard(with_invoices):
     Store().save_contract(*PHONE, "Yettel", today - timedelta(days=700), today + timedelta(days=20))
     Store().save_contract(*LYULIN, "Vivacom", None, today + timedelta(days=200))
     app = open_page(PAGES[0])
-    (warning,) = [w.value for w in app.warning if "договорът" in w.value]
+    (warning,) = [m.value for m in app.markdown if "договорът" in m.value]
     assert "Телефон, Yettel" in warning and "още 20 дни" in warning
-    assert "Интернет Люлин, Vivacom" in html(app)
+    assert "Интернет Люлин, Vivacom" in cards(app)["Договори"]
+    app.button(key=f"renew_{Store().contracts()[-1]['id']}").click().run()  # новият се въвежда направо оттук
+    app.button(key="save_phone_common_new").click().run()
+    assert not app.exception and [c["signed"] for c in Store().contracts() if c["service"] == "phone"] == [
+        today - timedelta(days=700), today + timedelta(days=21)]
+    assert not [m for m in app.markdown if "договорът" in m.value]
+    Store().delete_contract(max(c["id"] for c in Store().contracts()))
     app = open_page("views/phone.py")
     assert any("Нов договор" in w.value for w in app.warning)
 
@@ -818,6 +981,33 @@ def test_older_tax_year_is_added_with_the_button(with_invoices):
     while [b for b in app.button if b.key == "taxes_year_new"]:
         app.button(key="taxes_year_new").click().run()
     assert tax_years_shown(app)[-1] == years[-1]
+
+
+def test_saved_taxes_are_summed_by_year(with_invoices):
+    """„Да ги виждам в таблица долу, обобщено“: само записаното, най-новата година е първа."""
+    Store().load_seed(config.SEED_FILE)
+    car, year = Store().save_tax_item("Кола", "", "common"), 2026
+    app = open_page("views/taxes.py")
+    assert f"<b>{year}</b><br><small class='b-muted'>1 от 2 обекта</small>" in cards(app)["По години"]
+    Store().set_taxes({(car, year): 20.0, (1, year + 1): 44.0, (car, year + 1): 19.0, (1, year + 2): 46.0})
+    shown = cards(open_page("views/taxes.py"))["По години"]
+    rows = [re.sub(r"<[^>]+>", " ", r).split() for r in shown.split("<tbody>")[1].split("</tr>")[:-1]]
+    assert rows == [
+        ["2028", "1", "от", "2", "обекта", "46,00", "46,00", "3,83", "+2,00"],
+        ["2027", "44,00", "19,00", "63,00", "5,25", "+3,00"], ["2026", "40,00", "20,00", "60,00", "5,00"],
+        ["Общо", "130,00", "39,00", "169,00"]]
+    app = open_page("views/taxes.py")
+    app.text_input(key=tax_field(1, 2028)).set_value("21").run()
+    assert "67,00" not in cards(app)["По години"]  # още не е записано
+    app.button(key="taxes_save").click().run()
+    assert "67,00" in cards(app)["По години"]
+
+
+@pytest.mark.parametrize("day, years", [("2027-12-31", [2026, 2027]), ("2028-01-01", [2026, 2027, 2028])])
+def test_new_year_brings_its_own_tax_column(with_invoices, day, years):
+    """„Като свърши 2027, ще добави 2028, нали?“: да, и ако 2027 не е попълнена."""
+    with time_machine.travel(f"{day}T12:00:00+00:00", tick=True):
+        assert tax_years_shown(open_page("views/taxes.py")) == years
 
 
 def test_wrong_tax_is_not_saved(with_invoices):

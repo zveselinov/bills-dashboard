@@ -489,10 +489,10 @@ def _operator_form(was: str | None) -> None:
 
 # ---------- договор ----------
 
-def _date(label: str, key: str, on_change: Callable[[], None] | str = "rerun") -> date | None:
+def _date(label: str, key: str, place, on_change: Callable[[], None]) -> date | None:
     """Приема и писане „14.03.2027“, и избор от календара. Първата стойност е в session_state."""
-    return st.date_input(label, value=None, format="DD.MM.YYYY", min_value=date(2015, 1, 1), key=key, on_change=on_change,
-                         max_value=date(date.today().year + 10, 12, 31))
+    return place.date_input(label, value=None, format="DD.MM.YYYY", min_value=date(2015, 1, 1), key=key,
+                            on_change=on_change, max_value=date(date.today().year + 10, 12, 31))
 
 
 def edit_contract(service: str, prop: str, contract: dict | None = None) -> None:
@@ -500,15 +500,17 @@ def edit_contract(service: str, prop: str, contract: dict | None = None) -> None
     ui.window("Поправи договора" if contract else "Нов договор", _contract_form, service, prop, contract)
 
 
-TERMS = {"12": "12 месеца", "24": "24 месеца", "other": "друг", "open": "без срок"}
+TERMS = {12: "12 месеца", 24: "24 месеца", 0: "без срок"}
+
+Dates = tuple[date | None, date | None]
 
 
-def _term_of(contract: dict) -> str:
-    """Срокът, както се избира в прозореца."""
-    if contract["expires"] is None:
-        return "open"
-    begins = {contracts.start_before(contract["expires"], int(n)): n for n in ("12", "24")}
-    return begins.get(contract["signed"], "other")
+def _term_of(signed: date | None, expires: date | None) -> int | None:
+    """Кой от бутоните за срока отговаря на двете дати. None: друг срок, или едната дата я няма."""
+    if expires is None:
+        return 0
+    return next((n for n in (12, 24) if signed and (
+        contracts.end_after(signed, n) == expires or contracts.start_before(expires, n) == signed)), None)
 
 
 def _next_start(last: dict | None, today: date) -> date | None:
@@ -520,49 +522,63 @@ def _next_start(last: dict | None, today: date) -> date | None:
     return today
 
 
-Dates = tuple[date | None, date | None]
-
-
 def _contract_dates(service: str, contract: dict | None, last: dict | None, key: str) -> tuple[Dates, str]:
-    """((начало, край), какво не е наред). Пише се краят, а началото следва от срока. При друг срок се пише и то."""
-    state, today = st.session_state, date.today()
-    end, term, offered = f"expires_{key}", f"term_{key}", f"offered_{key}"
-    usual = "12" if service == "internet" else "24"
-    start = contract["signed"] if contract else _next_start(last, today)
+    """((начало, край), какво не е наред). И двете дати се пишат.
 
-    def offer() -> date | None:
-        """Краят, ако договорът започва, когато се очаква. Човек го сменя, само ако не е така."""
-        return contracts.end_after(start, int(state[term])) if start and state[term] in ("12", "24") else None
+    Коя да е от тях, докато не е написана, се смята от другата и от срока. Написаната от човек никога не се мести сама.
+    """
+    state = st.session_state
+    start, end, term, filled = (f"{name}_{key}" for name in ("signed", "expires", "term", "filled"))
+    usual = 12 if service == "internet" else 24
 
-    if term not in state:  # прозорецът се отваря
-        kind = _term_of(contract or last) if contract or last else usual
-        state[term] = kind if contract or kind in ("12", "24") else usual  # новият е за колкото досегашния
-        state[offered] = None if contract else offer()
-        state[end] = contract["expires"] if contract else state[offered]
+    def fill(this: str, months: int) -> None:
+        state[this] = (contracts.end_after(state[start], months) if this == end
+                       else contracts.start_before(state[end], months))
+        state[filled] = this  # сметната е, а не написана
 
-    def end_typed() -> None:
-        if state[end] and state[term] == "open":
-            state[term] = usual
+    if start not in state:  # прозорецът се отваря
+        state[start], state[end] = (contract["signed"], contract["expires"]) if contract else (
+            _next_start(last, date.today()), None)
+        state[filled], state[term] = None, _term_of(state[start], state[end])
+        if contract is None:  # новият е за колкото досегашния
+            state[term] = (last and _term_of(last["signed"], last["expires"])) or usual
+            if state[start]:
+                fill(end, state[term])
 
-    def term_chosen() -> None:
-        if state[term] == "open":
-            state[end] = None
-        elif state[end] in (None, state[offered]) and (new := offer()) and new >= today:
-            state[end] = state[offered] = new
+    def typed(this: str, other: str) -> None:
+        if state[filled] == this:
+            state[filled] = None
+        if state[this] is None and state[filled] == other:  # другата е сметната от изтритата
+            state[other] = state[filled] = None
+        elif state[this] and (state[filled] == other or (state[other] is None and (this == end or state[term] != 0))):
+            fill(other, state[term] or usual)
+        if state[start] and state[end]:
+            state[term] = _term_of(state[start], state[end])
+        elif state[end] or state[term]:
+            state[term] = None
 
-    expires = _date("Край на договора", end, end_typed)
-    kind = st.segmented_control("Срок", list(TERMS), format_func=TERMS.get, required=True, key=term, on_change=term_chosen)
-    if kind == "open":
-        return (start, None), ""
-    if kind == "other":
-        state.setdefault(f"signed_{key}", start or (expires and contracts.start_before(expires, int(usual))))
-        signed = _date("Начало на договора", f"signed_{key}") or (None if contract else start)
-    else:
-        signed = expires and contracts.start_before(expires, int(kind))
+    def chosen() -> None:
+        if state[term] == 0:
+            if state[filled] == start:
+                state[start] = None
+            state[end] = state[filled] = None
+        elif state[start] and state[filled] != start:
+            fill(end, state[term])
+        elif state[end]:
+            fill(start, state[term])
+
+    left, right = st.columns(2)
+    signed = _date("Начало на договора", start, left, lambda: typed(start, end))
+    expires = _date("Край на договора", end, right, lambda: typed(end, start))
+    st.segmented_control("Срок", list(TERMS), format_func=TERMS.get, required=True, key=term, on_change=chosen,
+                         help="Попълва края от началото. Ако знаеш само края, смята началото от него")
+    if state[filled] == start:
+        st.caption("Началото е сметнато от края и срока. Ако в договора е друго, поправи го: от него зависи от кой месец "
+                   "се брои.")
     if expires is None:
-        return (signed, None), "Напиши края на договора или избери „без срок“."
-    wrong = signed is not None and expires <= signed
-    return (signed, expires), "Договорът свършва, преди да е започнал. Провери датите." if wrong else ""
+        return (signed, None), "" if state[term] == 0 else "Напиши края на договора или избери „без срок“."
+    wrong = signed is not None and expires < signed
+    return (signed, expires), "Краят е преди началото. Провери датите." if wrong else ""
 
 
 def _contract_form(service: str, prop: str, contract: dict | None) -> None:
@@ -575,32 +591,39 @@ def _contract_form(service: str, prop: str, contract: dict | None) -> None:
     operator = _operator(base["operator"] if base else "", f"operator_{key}")
     (signed, expires), wrong_dates = _contract_dates(service, contract, last, key)
 
-    start = contracts.first_bill(signed or today)
+    # Преместен напред край не е поправка, а подновяване: старият договор и цената му трябва да останат
+    replaced = contract
+    if contract and not wrong_dates and (since := contracts.renewed_from(contract, signed, expires)):
+        near = signed != contract["signed"] or (contract["expires"] - today).days <= contracts.REMIND_DAYS
+        if st.checkbox(f"Подновен е: нов договор от {ui.day(since)}, а досегашният до {ui.day(contract['expires'])} остава "
+                       "в историята", value=near, key=f"keep_{key}",
+                       help="Без отметка само се поправят датите на този договор"):
+            signed, replaced = since, None
+
+    first = contracts.first_bill(signed or today)
     price, wrong, new_price = None, "", False
     if contract is None:
-        price, wrong = _price_fields(service, tariffs, key, start)
-        in_force = tariff_for(tariffs, start)[0] if tariffs else {}
+        price, wrong = _price_fields(service, tariffs, key, first)
+        in_force = tariff_for(tariffs, first)[0] if tariffs else {}
         new_price = price["amount"] is not None and any(price[k] != in_force.get(k) for k in price)
     note = st.text_input("План или бележка", value=contract["note"] if contract else "", placeholder="по желание",
                          key=f"note_{key}")
 
-    # Края с цял срок напред не е поправка, а новият договор: старият, платеното и цената му трябва да останат
-    replaced = contract
-    if contract and signed and contracts.is_next(contract, signed) and st.checkbox(
-            f"Това е новият договор. Досегашният, до {ui.day(contract['expires'])}, остава в историята", value=True,
-            key=f"keep_{key}", help="Махни отметката, ако старата дата просто е била сгрешена"):
-        replaced = None
-
-    if expires and not wrong_dates:
-        since = f"От {ui.day(signed)} до " if signed else "До "
-        st.markdown(f"{since}**{ui.long_day(expires)}**, {contracts.left(expires, today)}.")
     if not wrong_dates:
         draft = {"id": replaced["id"] if replaced else 1 + max((c["id"] for c in everyone), default=0),
                  "service": service, "property": prop, "signed": signed, "expires": expires}
         until = mm.label(payments.last_month([c for c in everyone if c is not replaced] + [draft], service, prop, today),
                          full=True)
-        st.caption(f"Месеците в „Колко платих“ ще стигат до {until}." + (
-            f" Новата цена, {eur(monthly_amount(price))} на месец, е от {mm.label(start, full=True)}." if new_price else ""))
+        if expires:
+            st.markdown(f"{f'{contracts.length(signed, expires)}, до' if signed else 'До'} **{ui.long_day(expires)}**, "
+                        f"{contracts.left(expires, today)}.")
+        told = [_months_told(signed and first, expires and until)]
+        flat = ui.get_ledger().starts.get(prop, "") if signed and prop != COMMON else ""
+        if first < flat:
+            told.append(f"Първата фактура за апартамента е чак за {mm.label(flat, full=True)}, провери началото.")
+        if new_price:
+            told.append(f"Новата цена е {eur(monthly_amount(price))} на месец.")
+        st.caption(" ".join(filter(None, told)))
     problem = ("Избери оператора или напиши новия." if not operator else wrong_dates or
                (f"„{wrong}“ не е сума. Напиши я така: 12,50" if wrong else ""))
     row = st.container(horizontal=True)
@@ -612,9 +635,17 @@ def _contract_form(service: str, prop: str, contract: dict | None) -> None:
     elif pressed:
         store.save_contract(service, prop, operator, signed, expires, note, replaced and replaced["id"])
         if new_price:
-            store.set_tariff(service, prop, price["amount"], price["per"], start, price["speed_mbps"])
+            store.set_tariff(service, prop, price["amount"], price["per"], first, price["speed_mbps"])
         st.toast(f"Запазено: договор с {operator}. „Колко платих“ стига до {until}.", duration="long")
         st.rerun()
+
+
+def _months_told(first: str | None, until: str | None) -> str:
+    """„Месеците по него: юни 2026 – май 2027.“: от датите само не личи от коя сметка нататък е новият договор."""
+    since = first and mm.label(first, full=True)
+    if since and until:
+        return f"Месеците по него: {since} – {until}."
+    return f"Месеците по него са от {since} нататък." if since else f"Месеците по него са до {until}." if until else ""
 
 
 def _delete_contract(row, contract: dict, tariffs: list[dict], key: str) -> None:

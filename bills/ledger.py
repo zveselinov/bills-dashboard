@@ -13,7 +13,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Collection
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import date
 from functools import cached_property
@@ -97,6 +97,14 @@ class Ledger:
                 return month
         return None
 
+    def last_year(self, prop: str | None = None) -> list[str]:
+        """Последните 12 месеца, за които са дошли сметките.
+
+        Започнатият месец не е сред тях: с първата фактура за него сборът би паднал, вместо да се вдигне.
+        """
+        last = self.last_complete(prop) or self.months[-1]
+        return mm.span(mm.add(last, -11), last)
+
     def full_since(self, months: list[str], prop: str | None = None) -> str:
         """От кой месец нататък сумите са сравними: апартаментът вече е в данните, с всичките си сметки."""
         late = [start for start in self.late_services(months, prop).values() if start <= months[-1]]
@@ -114,6 +122,17 @@ class Ledger:
     def total(self, month: str, prop: str | None = None) -> float:
         return self._sums[0].get((prop, month), 0.0)
 
+    def bills(self, month: str, prop: str | None = None) -> dict[Pair, float]:
+        """Колко е всяка сметка за месеца."""
+        return {pair: amount for pair, amount in self._by_bill.get(month, {}).items() if prop in (None, pair[0])}
+
+    @cached_property
+    def _by_bill(self) -> dict[str, dict[Pair, float]]:
+        out: dict[str, dict[Pair, float]] = defaultdict(lambda: defaultdict(float))
+        for prop, month, service, amount in zip(*(self.rows[c] for c in ("property", "month", "service", "amount"))):
+            out[month][prop, service] += amount
+        return out
+
     @cached_property
     def _sums(self) -> tuple[Sums, Sums]:
         """Всичко и само редовното, без еднократните. Едно минаване вместо отделно търсене за всеки месец."""
@@ -128,7 +147,7 @@ class Ledger:
 
 def build(docs: list[dict], recurring: list[dict] = (), overrides: dict | None = None,
           taxes: list[dict] = (), expenses: list[dict] = (), excel: pd.DataFrame | None = None,
-          today: date | None = None, agreements: list[dict] = ()) -> Ledger:
+          today: date | None = None, agreements: Sequence[dict] = ()) -> Ledger:
     now = mm.of(today or date.today())
     expenses = [e for e in expenses if e["month"] <= now]  # за бъдещ месец: брои се, когато той дойде
     rows, covered = _metered(docs)
@@ -148,7 +167,7 @@ def build(docs: list[dict], recurring: list[dict] = (), overrides: dict | None =
     for r in recurring:
         starts.setdefault(r["property"], r["valid_from"])
 
-    rows += _recurring(recurring, overrides or {}, horizon, starts, contracts.beginnings(agreements))
+    rows += _recurring(recurring, overrides or {}, horizon, starts, agreements)
     rows += _taxes(taxes, horizon, starts)
     # Ръчно въведена сметка за ток, вода или парно запушва липсващата фактура, докато самата фактура не дойде
     replaced = [e for e in expenses if e["month"] in covered.get((e["property"], e["service"]), ())]
@@ -299,7 +318,7 @@ def group_recurring(recurring: list[dict]) -> dict[Pair, list[dict]]:
 
 
 def _recurring(recurring: list[dict], overrides: dict, horizon: list[str], starts: dict[str, str],
-               beginnings: dict[Pair, str]) -> list[dict]:
+               agreements: Sequence[dict]) -> list[dict]:
     rows = []
     groups = group_recurring(recurring)
     for service, prop, _ in overrides:  # платено, без да има въведена цена
@@ -308,7 +327,8 @@ def _recurring(recurring: list[dict], overrides: dict, horizon: list[str], start
         since = first = min((t["valid_from"] for t in tariffs), default=None)
         if tariffs and next(t for t in tariffs if t["valid_from"] == first).get("backfill", True):
             # Апартаментът си има начало. Телефонът няма, затова за него е годината на първия договор
-            since = min(first, max(starts[prop], beginnings.get((prop, service), "") if prop == COMMON else ""))
+            since = min(first, max(starts[prop], contracts.first_year(agreements, service, prop)) if prop == COMMON
+                        else contracts.service_start(agreements, service, prop, starts[prop]))
         for month in horizon:
             if (service, prop, month) in overrides:
                 amount, source = overrides[(service, prop, month)], "manual"
@@ -323,20 +343,21 @@ def _recurring(recurring: list[dict], overrides: dict, horizon: list[str], start
     return rows
 
 
-def tax_amount(item: dict, year: int, since: str | None = None) -> tuple[float | None, bool]:
-    """Данъкът за годината. True, ако не е въведен и е приета сумата от най-близката въведена година.
+def tax_year(item: dict, year: int, since: str | None = None) -> int | None:
+    """По сумата за коя година се смята данъкът: за същата, ако е въведена, иначе за последната преди нея.
 
     since: първият месец на апартамента. За години преди първата въведена се приема нейната сума, както при другите
     постоянни разходи, иначе старите месеци изглеждат по-евтини. Апартамент, който още го е нямало, няма и данък.
     """
-    amounts = item["amounts"]
-    if year in amounts:
-        return amounts[year], False
-    if earlier := [y for y in amounts if y < year]:
-        return amounts[max(earlier)], True
-    if amounts and since is not None and since <= f"{year}-12":
-        return amounts[min(amounts)], True
-    return None, False
+    if earlier := [y for y in item["amounts"] if y <= year]:
+        return max(earlier)
+    return min(item["amounts"], default=None) if since is not None and since <= f"{year}-12" else None
+
+
+def tax_amount(item: dict, year: int, since: str | None = None) -> tuple[float | None, bool]:
+    """Данъкът за годината. True, ако не е въведен и е приета сумата от друга година, виж tax_year()."""
+    source = tax_year(item, year, since)
+    return (None, False) if source is None else (item["amounts"][source], source != year)
 
 
 def tax_years(items: list[dict], this_year: int) -> list[int]:

@@ -23,6 +23,7 @@ class Tokens:
     fixed: str
     electricity_night: str   # по-тъмна стъпка на същия цвят: част от тока
     hot_water: str           # топлата вода: и в кубиците, и в парното
+    urgent: str              # червен текст: цветът на парното е за графиките и за букви не стига контрастът
     properties: tuple[str, ...]
     common: str
 
@@ -30,13 +31,13 @@ class Tokens:
 DARK = Tokens(
     surface="#1c2126", ink="#edf0f2", muted="#a3adb5", grid="#2c333a", axis="#4a555e",
     water="#338ced", electricity="#d28e05", heating="#d8453a", fixed="#76828c",
-    electricity_night="#855c00", hot_water="#cc7db3",
+    electricity_night="#855c00", hot_water="#cc7db3", urgent="#f0695d",
     properties=("#9887ef", "#00a888"), common="#76828c",
 )
 LIGHT = Tokens(
     surface="#ffffff", ink="#1b2024", muted="#5c6870", grid="#e4e8eb", axis="#bcc5cb",
     water="#257de0", electricity="#e0a100", heating="#d8402f", fixed="#929ea7",
-    electricity_night="#8a6300", hot_water="#a2468a",
+    electricity_night="#8a6300", hot_water="#a2468a", urgent="#c9301f",
     properties=("#6a4ce2", "#00b894"), common="#929ea7",
 )
 
@@ -219,6 +220,6 @@ table.b-table tr.sum td {{ font-weight: 700; border-top: 1px solid {t.axis}; }}
   [class*="st-key-line_"] [data-testid="stBaseButton-tertiary"] {{ padding-left: 0; padding-right: 0; }}
   table.b-table {{ font-size: .92rem; }}
   table.b-table th, table.b-table td {{ padding-left: .2rem; padding-right: .2rem; }}
-  table.b-table td:first-child {{ white-space: normal; min-width: 7.5rem; }}
+  table.b-table:not(.tight) td:first-child {{ white-space: normal; min-width: 7.5rem; }}
 }}
 </style>"""

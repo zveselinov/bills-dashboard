@@ -168,6 +168,8 @@ def test_next_year_is_still_there_when_the_new_month_has_only_one_bill(store, lo
         start, end = mm.bounds(month)
         load(power(i, month, 100, 40, (1000 + 100 * i, 500 + 40 * i)),
              f.toplo(f"16000000{i:02d}", start, end, hot=0.2, heating=0.3, due=end))
-    before = insights.next_year(ledger.build(store.documents(), today=TODAY), [], [])
+    book = ledger.build(store.documents(), today=TODAY)
+    before = insights.next_year(book, [], [])
+    assert before == pytest.approx(12 * book.total("2026-11"), abs=0.1)  # с таксата за дялово разпределение
     load(power(12, "2026-12", 100, 40, (2200, 980)))
     assert insights.next_year(ledger.build(store.documents(), today=D(2027, 1, 10)), [], []) == pytest.approx(before)

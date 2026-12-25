@@ -25,7 +25,7 @@ month_keys = {name: m for m, name in month_names.items()}
 
 # ---------- колко е всичко, на месец и на година ----------
 
-costs = insights.fixed_costs(store.recurring(), store.taxes(), this_month, store.contracts())
+costs = insights.fixed_costs(store.recurring(), store.taxes(), this_month, store.contracts(), ui.get_ledger().starts)
 by_property = {p: [c for c in costs if c.property == p] for p in names}
 by_property = {p: cs for p, cs in by_property.items() if cs}
 
@@ -56,6 +56,15 @@ def cost_line(key: str, name: str, since: str, monthly: str, per_year: str, styl
     return row
 
 
+def in_force(c: insights.FixedCost) -> str:
+    """Откога е цената."""
+    if c.tariff is None:
+        return f"за {c.since}"
+    if c.since > this_month:
+        return "и преди това" if c.yearly else "още не е започнал"
+    return f"{'от' if c.yearly else 'спрян от'} {month_names[c.since]}"
+
+
 EDIT = 28 if ui.is_phone() else 36  # ширина на бутона; редовете без бутон пазят същото място
 card = st.card("На месец и на година", caption="По цените, които важат сега. Телефонът, интернетът и данъците се "
                "поправят в своите табове.")
@@ -71,10 +80,7 @@ with card, st.container(gap=None):
         cost_line(f"sum_{p}", names[p], "", num(sum(c.monthly for c in group)), num(sum(c.yearly for c in group)),
                   "b-strong").html("&nbsp;", width=EDIT)
         for c in group:
-            since = f"за {c.since}" if c.tariff is None else (
-                f"от {month_names[c.since]}" if c.since <= this_month else f"започва от {month_names[c.since]}")
-            if c.tariff and not c.yearly:
-                since = f"спрян от {month_names[c.since]}"
+            since = in_force(c)
             if c.upcoming:
                 since += (f"<br>от {month_names[c.upcoming['valid_from']]}: "
                           f"{num(monthly_amount(c.upcoming))} на месец")

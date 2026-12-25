@@ -102,7 +102,8 @@ def main() -> int:
         print(f"{'ЗАКЪСНЯВА' if e.late else 'ОЧАКВА СЕ'}: {SERVICES[e.service]} {names[e.property]}, "
               f"{'след' if e.later else 'около'} {e.about:%d.%m.%Y}")
     for d in insights.upcoming(docs, today):
-        print(f"ДО {d['due_date']:%d.%m.%Y}: {SERVICES[d['service']]} {names[d['property']]}, {d['to_pay_eur']:.2f} €")
+        print(f"{'ПРОСРОЧЕНА ОТ' if d['due_date'] < today else 'ДО'} {d['due_date']:%d.%m.%Y}: {SERVICES[d['service']]} "
+              f"{names[d['property']]}, {d['to_pay_eur']:.2f} €")
     for c in contracts.ending(store.contracts(), today):
         where = "" if c["property"] == COMMON else f" {names[c['property']]}"
         print(f"ДОГОВОР: {SERVICES[c['service']]}{where}, {c['operator']}, до {c['expires']:%d.%m.%Y} "

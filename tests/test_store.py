@@ -81,6 +81,17 @@ def test_new_price_keeps_the_old_one_and_same_month_replaces_it(store):
     assert (cost.name, cost.yearly, cost.upcoming) == ("Интернет 200 Mbps", 84.0, None)
 
 
+def test_cost_that_starts_later_is_not_paid_yet(store):
+    """Нов разход от март: дотогава „на месец“ и „на година“ са без него, а се вижда откога идва."""
+    store.set_tariff("other", "lyulin", 5.0, "month", "2027-03")
+    (cost,) = insights.fixed_costs(store.recurring(), [], "2026-12")
+    assert (cost.monthly, cost.yearly, cost.upcoming["valid_from"]) == (0.0, 0.0, "2027-03")
+    (cost,) = insights.fixed_costs(store.recurring(), [], "2027-03")
+    assert (cost.monthly, cost.upcoming) == (5.0, None)
+    store.set_tariff("entrance", "lyulin", 3.0, "month", "2027-03", backfill=True)  # „плащах толкова и преди това“
+    assert [c.monthly for c in insights.fixed_costs(store.recurring(), [], "2026-12")] == [3.0, 0.0]
+
+
 def test_database_from_the_previous_version_is_upgraded(tmp_path):
     path = tmp_path / "bills.db"
     with sqlite3.connect(path) as db:

@@ -127,6 +127,12 @@ def test_expected_invoices(store, load):
     soon = coming(store, D(2027, 1, 12))  # още може да дойде: следващата след нея не се споменава
     assert soon == [("heating", "2026-12", D(2026, 12, 31), False), ("electricity", "2026-12", D(2027, 1, 10), False)]
 
+    def due(today):  # коя вече е време да се качи
+        docs = store.documents()
+        return [e.service for e in gaps.expected(ledger.build(docs, today=today), docs, today) if e.out]
+    assert due(D(2027, 1, 12)) == []  # токът се бави два дни, а парното носи дата 31.12, но излиза по-късно
+    assert due(D(2027, 1, 13)) == ["electricity"] and due(D(2027, 1, 16)) == ["heating", "electricity"]
+
 
 def test_invoices_read_by_an_older_parser_are_refreshed_once(store, load, folder):
     load(power(1, D(2026, 7, 4), D(2026, 8, 3), 100, 40, (12900, 990)))

@@ -14,7 +14,8 @@ if book.rows.empty:
     ui.stop()
 
 names = ui.store().properties()
-_, months, _ = ui.filters(book, apartments=False)
+period = ui.choose_period(book)
+months = period.months
 apartments = [p for p in names if p != COMMON and not book.select(p, months).empty]
 if not apartments:
     st.info("Няма разходи по апартаменти за този период.")
@@ -35,7 +36,8 @@ for start in range(0, len(apartments), 2):
         rows = book.select(prop, months)
         ghosts = [charts.Ghost(g.month, g.service, g.amount, SERVICES[g.service], g.awaited)
                   for g in absent if g.property == prop]
-        average, full = insights.average_month(book, prop, months)
+        average = insights.average(book, period.ending(book.last_complete(prop) or months[-1]), prop)
+        full = len(average.months)
         data = rows.pivot_table(index="month", columns="service", values="amount", aggfunc="sum").reindex(months)
         data = data[[s for s in SERVICES if s in data]].rename(columns=SERVICES)
         data["Общо"] = data.sum(axis=1)
@@ -45,8 +47,8 @@ for start in range(0, len(apartments), 2):
                 names[prop],
                 charts.monthly_stack(t, rows, months, height=320, y_max=highest, y_min=lowest, ghosts=ghosts, narrow=True),
                 data, f"apartment_{prop}",
-                caption=f"Средно {eur(average, 0)} на месец, {eur(12 * average, 0)} на година"
-                        + (f" (по {ui.count(full, 'месец', 'месеца')})" if full < 12 else "") if full else None,
+                caption=f"Средно {eur(average.amount, 0)} на месец, {eur(12 * average.amount, 0)} на година"
+                        + (f" (по {ui.count(full, 'месец', 'месеца')})" if full < 12 else "") if average.full else None,
                 alt=f"Разход по месеци за {names[prop]}",
                 on_month=lambda m, p=prop: panels.month_details(m, p), months=months)
 
@@ -57,10 +59,14 @@ left, right = st.columns([1.5, 1], gap="medium")
 if month:
     present = [p for p in apartments if book.total(month, p)]
     cells = book.select(None, [month]).pivot_table(index="service", columns="property", values="amount", aggfunc="sum")
-    body = [[f"{ui.key(t, s)}{SERVICES[s]}"]
-            + [num(cells.at[s, p]) if p in cells and pd.notna(cells.at[s, p]) else '<span class="b-muted">няма</span>'
-               for p in present]
-            for s in SERVICES if s in cells.index and cells.loc[s, [p for p in present if p in cells]].notna().any()]
+    late = {(g.property, g.service): "чака се" if g.awaited else "липсва" for g in ui.without_invoice(book, [month])}
+
+    def cell(s: str, p: str) -> str:
+        known = s in cells.index and p in cells and pd.notna(cells.at[s, p])
+        return num(cells.at[s, p]) if known else f'<span class="b-muted">{late.get((p, s), "няма")}</span>'
+
+    body = [[f"{ui.key(t, s)}{SERVICES[s]}", *(cell(s, p) for p in present)] for s in SERVICES
+            if any((p, s) in late or (s in cells.index and p in cells and pd.notna(cells.at[s, p])) for p in present)]
     sums = {p: book.total(month, p) for p in present}
     fixed = {p: cells[p].reindex(FIXED).sum() for p in present}
     body.append(["от тях постоянни"] + [f"{num(fixed[p])} <span class='b-muted'>({fixed[p] / sums[p]:.0%})</span>"

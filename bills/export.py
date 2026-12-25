@@ -38,7 +38,7 @@ def paid_frame(store: Store, names: dict[str, str]) -> pd.DataFrame:
     agreements, recurring, overrides = store.contracts(), store.recurring(), store.overrides()
     rows = []
     for service, prop in sorted({(s, p) for s, p, _ in overrides}, key=lambda x: (RECURRING.index(x[0]), x[1])):
-        first = contracts.beginnings(agreements).get((prop, service), "")
+        first = contracts.first_year(agreements, service, prop)
         rows += [{
             "Услуга": SERVICES[service], "Апартамент": names[prop], "Месец": month, "Платено, €": amount,
             "По договор, €": payments.usual(recurring, service, prop, month),

@@ -79,8 +79,10 @@ def beginning(agreements: list[dict], tariffs: list[dict], service: str, prop: s
 
     start: първият месец на апартамента в таблото. Преди него няма какво да се приема.
     """
-    signed = contracts.beginnings(agreements).get((prop, service))
-    return max(start, signed or (f"{tariffs[0]['valid_from'][:4]}-01" if tariffs else ""))
+    if prop != COMMON and start:
+        start = contracts.service_start(agreements, service, prop, start)
+    year = contracts.first_year(agreements, service, prop)
+    return max(start, year or (f"{tariffs[0]['valid_from'][:4]}-01" if tariffs else ""))
 
 
 def history(service: str, prop: str, recurring: list[dict], overrides: Overrides, excel: pd.DataFrame | None,
