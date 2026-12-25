@@ -96,7 +96,7 @@ for account in [a for a in store.accounts() if a["property"] is None]:
 
 if not docs:
     st.info("Още няма фактури.")
-    st.stop()
+    ui.stop()
 
 # ---------- има ли липсваща фактура ----------
 
@@ -193,7 +193,7 @@ def details(d: dict) -> None:
                     icon=":material/sync_alt:")
         actions = st.container(horizontal=True)
         if path:
-            actions.download_button("Изтегли PDF", path.read_bytes(), file_name=f"{provider} {d['number']}.pdf",
+            actions.download_button("Изтегли PDF", lambda: library.read(d), file_name=f"{provider} {d['number']}.pdf",
                                     mime="application/pdf", icon=":material/download:", on_click="ignore")
         if actions.button("Не е платена" if d["paid"] else "Отбележи като платена", icon=":material/check:"):
             store.set_paid(d["id"], not d["paid"])
@@ -230,7 +230,7 @@ with st.expander("Изтегляне и поддръжка", icon=":material/bui
         results = ui.import_with_progress(lambda p: ingest.read_again(store, p), len(docs), "Прочитам наново")
         failed = [r for r in results if r.status == ingest.ERROR]
         st.toast(f"Прочетени {len(results) - len(failed)} фактури" + (f", {len(failed)} с грешка" if failed else ""))
-    if lost := st.session_state.get("lost_pdfs"):
+    if lost := ui.folder().lost:
         st.warning(f"{ui.count(len(lost), 'фактура е', 'фактури са')} без PDF: № {', '.join(lost[:10])}"
                    + (f" и още {len(lost) - 10}" if len(lost) > 10 else "")
                    + ". Сумите са в сметката. Качи ли се файлът пак, мястото му се попълва.", icon=":material/draft:")

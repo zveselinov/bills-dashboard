@@ -1,16 +1,19 @@
 """Какво стои зад числата: цена или потребление, студ или повече топлене, какво предстои."""
 from __future__ import annotations
 
+from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date
+from math import isnan
+from typing import NamedTuple
 
 import pandas as pd
 
 from . import contracts, usage
 from . import months as mm
 from .config import PROVIDERS, RECURRING, SERVICES
-from .ledger import ACTIVE_MONTHS, Ledger, group_recurring, monthly_amount, tariff_for, tax_amount
+from .ledger import ACTIVE_MONTHS, Ledger, group_recurring, monthly_amount, price_in, tariff_for, tax_amount
 from .store import to_eur
 
 
@@ -32,46 +35,59 @@ class Change:
         return self.now - self.before
 
 
+class Bill(NamedTuple):
+    """Ред от книгата: само това, което трябва за сравнението."""
+    part: str
+    amount: float
+    qty: float    # nan: не се знае
+    price: float  # nan: не се знае
+
+
 def year_over_year(ledger: Ledger, months: list[str], prop: str | None = None) -> list[Change]:
     """Сравнява само месеци, за които има фактура и в двете години.
 
     Така липсваща фактура или услуга, която е започнала по-късно, не изглежда като поскъпване.
     """
+    rows = ledger.select(prop, [*months, *(mm.add(m, -12) for m in months)])
+    bills: dict[tuple[str, str, str], list[Bill]] = defaultdict(list)
+    for p, service, month, *bill in zip(*(rows[c] for c in ("property", "service", "month", *Bill._fields))):
+        bills[p, service, month].append(Bill(*bill))
+
     out = []
     for (p, service), covered in ledger.covered.items():
-        if prop and p != prop:
+        same = [m for m in months if all(x in covered and (p, service, x) in bills for x in (m, mm.add(m, -12)))]
+        if not same:
             continue
-        pairs = [m for m in months if m in covered and mm.add(m, -12) in covered]
-        rows = ledger.rows[(ledger.rows["property"] == p) & (ledger.rows["service"] == service)]
-        by_month = {m: g for m, g in rows.groupby("month")}
-        pairs = [m for m in pairs if m in by_month and mm.add(m, -12) in by_month]
-        if not pairs:
-            continue
-
-        old_rows = rows[rows["month"].isin([mm.add(m, -12) for m in pairs])]
-        new_rows = rows[rows["month"].isin(pairs)]
-        before, now = float(old_rows["amount"].sum()), float(new_rows["amount"].sum())
-        q0, q1 = float(old_rows["qty"].sum()), float(new_rows["qty"].sum())
+        pairs = [(bills[p, service, mm.add(m, -12)], bills[p, service, m]) for m in same]
+        (before, q0), (now, q1) = (_sums([b for pair in pairs for b in pair[i]]) for i in (0, 1))
         average = before / q0 if q0 > 0 else 0.0
-        used = sum(_from_usage(by_month[mm.add(m, -12)], by_month[m], average) for m in pairs)
-        out.append(Change(p, service, pairs, before, now, q0, q1, used, now - before - used))
+        used = sum(_from_usage(*pair, average) for pair in pairs)
+        out.append(Change(p, service, same, before, now, q0, q1, used, now - before - used))
     return sorted(out, key=lambda c: -abs(c.diff))
 
 
-def _from_usage(old: pd.DataFrame, new: pd.DataFrame, average: float) -> float:
+def _sums(bills: list[Bill]) -> tuple[float, float]:
+    return sum(b.amount for b in bills), sum(b.qty for b in bills if not isnan(b.qty))
+
+
+def _from_usage(old: list[Bill], new: list[Bill], average: float) -> float:
     """Колко € идват от различното количество, по цените отпреди година.
 
     Дневната и нощната тарифа се сравняват поотделно: повече дневен ток вместо нощен не е поскъпване.
     average: цената, ако за някоя част не се знае. Ръчно вписана сума няма количество и не казва нищо за него.
     """
-    if old["qty"].isna().all() or new["qty"].isna().all():
+    if any(all(isnan(b.qty) for b in bills) for bills in (old, new)):
         return 0.0
-    more = new.groupby("part")["qty"].sum().sub(old.groupby("part")["qty"].sum(), fill_value=0.0)
-    priced = old.dropna(subset=["price"])
-    rates = priced.loc[priced["qty"].abs().groupby(priced["part"]).idxmax()].set_index("part")["price"]
-    if set(more.index) <= set(rates.index):
-        return float((more * rates.reindex(more.index)).sum())
-    return float(more.sum()) * (float(rates.iloc[0]) if len(rates) == 1 else average)
+    more: dict[str, float] = defaultdict(float)
+    for bills, sign in ((new, 1), (old, -1)):
+        for b in bills:
+            more[b.part] += 0.0 if isnan(b.qty) else sign * b.qty
+    rates: dict[str, float] = {}
+    for b in sorted((b for b in old if not isnan(b.price)), key=lambda b: -abs(b.qty)):
+        rates.setdefault(b.part, b.price)  # сменена в периода цена: важи тази, по която е платено повече
+    if more.keys() <= rates.keys():
+        return sum(qty * rates[part] for part, qty in more.items())
+    return sum(more.values()) * (next(iter(rates.values())) if len(rates) == 1 else average)
 
 
 @dataclass
@@ -234,10 +250,9 @@ def average_month(ledger: Ledger, prop: str, months: list[str]) -> tuple[float, 
 
 def at_current_prices(rows: pd.DataFrame) -> float:
     """Колко биха стрували същите количества по последната известна цена. Таксите остават, каквито са били."""
-    priced = rows.dropna(subset=["price"]).sort_values("month")
-    latest = priced.groupby("part")["price"].last()
-    dearer = priced["qty"] * (priced["part"].map(latest) - priced["price"])
-    return float(rows["amount"].sum() + dearer.sum())
+    bills = [Bill(*bill) for bill in zip(*(rows.sort_values("month", kind="stable")[c] for c in Bill._fields))]
+    latest = {b.part: b.price for b in bills if not isnan(b.price)}
+    return sum(b.amount + (0.0 if isnan(b.price) else b.qty * (latest[b.part] - b.price)) for b in bills)
 
 
 def next_year(ledger: Ledger, recurring: list[dict], taxes: list[dict], prop: str | None = None,
@@ -262,7 +277,7 @@ def next_year(ledger: Ledger, recurring: list[dict], taxes: list[dict], prop: st
         total += 12 * at_current_prices(mine) / len(known)
     for (p, service), tariffs in group_recurring(recurring).items():
         if prop in (None, p) and service in ledger.services:
-            total += sum((overrides or {}).get((service, p, m), monthly_amount(tariff_for(tariffs, m)[0])) for m in ahead)
+            total += sum((overrides or {}).get((service, p, m), price_in(tariffs, m)) for m in ahead)
     if "tax" in ledger.services:
         total += sum((tax_amount(item, int(m[:4]))[0] or 0.0) / 12
                      for item in taxes if prop in (None, item["property"]) for m in ahead)

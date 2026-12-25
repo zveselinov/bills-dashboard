@@ -119,33 +119,31 @@ def last_invoice(d: dict, lines: list[usage.Line]) -> None:
 
 # ---------- договори и телефон ----------
 
-def contract_name(c: dict, names: dict[str, str]) -> str:
+def contract_name(c: dict) -> str:
     """„Телефон, A1“, „Интернет Люлин, Vivacom“"""
-    where = "" if c["property"] == COMMON else f" {names[c['property']]}"
-    return f"{SERVICES[c['service']]}{where}, {c['operator']}"
+    return f"{ui.contract_subject(c)}, {c['operator']}"
 
 
 def contract_warnings(today: date) -> None:
     """Напомня два месеца по-рано; изтеклият договор остава на екрана, докато не се въведе нов."""
-    names, everyone = ui.store().properties(), ui.store().contracts()
+    everyone = ui.store().contracts()
     for c in contracts.ending(everyone, today):
         if contracts.is_urgent(everyone, c, today):
             tense = "изтече" if c["expires"] < today else "изтича"
             row = st.container(horizontal=True, vertical_alignment="center", gap="small")
-            row.warning(f"**{contract_name(c, names)}**: договорът {tense} на {ui.long_day(c['expires'])} "
+            row.warning(f"**{contract_name(c)}**: договорът {tense} на {ui.long_day(c['expires'])} "
                         f"({contracts.left(c['expires'], today)}).", icon=":material/event_busy:", width="stretch")
             row.page_link(PAGE_OF[c["service"]][1], label="Въведи новия", icon=":material/arrow_forward:")
 
 
 def contract_lines(today: date, prop: str | None = None) -> None:
     """Кога изтича всеки договор, най-близкият е първи."""
-    names, everyone = ui.store().properties(), ui.store().contracts()
-    rows = []
+    everyone, rows = ui.store().contracts(), []
     for c in contracts.ending(everyone, today):
         if prop in (None, c["property"]):
             after = contracts.following(everyone, c)
             then = f"<br><small class='b-muted'>после {escape(after['operator'])}</small>" if after else ""
-            rows.append([escape(contract_name(c, names)) + then,
+            rows.append([escape(contract_name(c)) + then,
                          f"{ui.day(c['expires'])}<br><small class='b-muted'>{contracts.left(c['expires'], today)}</small>"])
     if rows:
         ui.html(ui.table(["Договор", "Изтича"], rows))
@@ -164,7 +162,7 @@ def contract_card(card, service: str, prop: str, today: date) -> None:
     if contract:
         term = f"за {contracts.term(contract['signed'], ends)} месеца" if contract["signed"] and ends else ""
         facts += [("Оператор", contract["operator"], term),
-                  ("Изтича", ui.day(ends), contracts.left(ends, today)) if ends else ("Изтича", "без срок", "")]
+                  ("Край на договора", *((ui.day(ends), contracts.left(ends, today)) if ends else ("без срок", "")))]
     if price and price["per"] == "year":
         facts.append(("Цена", eur(price["amount"]), f"на година, {eur(monthly_amount(price))} на месец"))
     elif price:
@@ -176,15 +174,15 @@ def contract_card(card, service: str, prop: str, today: date) -> None:
         if facts:
             ui.html(ui.stats(facts, even=len(facts) == 4))
         if contract is None:
-            st.write("С кого е договорът и докога? С него месеците в „Колко платих“ стигат до края му, а таблото напомня "
+            st.write("С кого е договорът и докога е? С него месеците в „Колко платих“ стигат до края му, а таблото напомня "
                      "два месеца по-рано.")
         elif contract["signed"] and ends:
             ui.html(_term_bar(contract, today, urgent))
         if contract and contract["note"]:
             ui.html(f"<p class='b-muted' style='margin:0'>{escape(contract['note'])}</p>")
         if after:
-            then = payments.usual(tariffs, service, prop, contracts.first_bill(after["signed"]))
-            st.write(f"След него: **{after['operator']}** от {ui.day(after['signed'])}"
+            then = payments.usual(tariffs, service, prop, contracts.first_bill(contracts.begins(after)))
+            st.write(f"След него: **{after['operator']}**" + (f" от {ui.day(after['signed'])}" if after["signed"] else "")
                      + (f" до {ui.day(after['expires'])}" if after["expires"] else "")
                      + (f", {eur(then)} на месец." if then is not None else "."))
         elif urgent and ends < today:
@@ -197,13 +195,13 @@ def contract_card(card, service: str, prop: str, today: date) -> None:
         if row.button("Нов договор" if contract else "Въведи договора", icon=":material/add:", key=f"contract_new_{key}",
                       type="secondary" if contract and not (urgent and not after) else "primary"):
             forms.edit_contract(service, prop)
-        if contract and row.button("Поправи", icon=":material/edit:", help="Оператор, дати, бележка",
+        if contract and row.button("Поправи", icon=":material/edit:", help="Оператор, край на договора, срок, бележка",
                                    key=f"contract_fix_{key}"):
             forms.edit_contract(service, prop, contract)
         if row.button("Цена", icon=":material/euro:", help="Нова цена от избран месец", key=f"contract_price_{key}"):
             forms.change_price(service, prop)
         if ends:
-            title = f"Изтича договорът: {contract_name(contract, ui.store().properties())}"
+            title = f"Изтича договорът: {contract_name(contract)}"
             row.download_button("В календара", contracts.calendar(contract, title), key=f"contract_ics_{key}",
                                 file_name=f"{service}-{ends.isoformat()}.ics", mime="text/calendar", icon=":material/event:",
                                 on_click="ignore", help="Събитие с напомняне 30 и 7 дни по-рано, за Outlook, Google "
@@ -238,6 +236,22 @@ def contract_history(service: str, today: date) -> None:
                     forms.edit_contract(service, prop, c)
 
 
+def operators_card() -> None:
+    """Списъкът, от който се избира в договорите. Един и същ е за телефона и за интернета."""
+    used: dict[str, list[str]] = {}
+    for c in ui.store().contracts():
+        used.setdefault(c["operator"], []).append(ui.contract_subject(c))
+    card = st.card("Оператори")
+    card.caption("От тях се избира в договора. Натисни някой, за да го преименуваш или изтриеш.")
+    if card.header_extras.button("Добави оператор", icon=":material/add:", key="operator_add"):
+        forms.edit_operator()
+    row = card.container(horizontal=True, gap="small")
+    for i, name in enumerate(ui.store().operators()):
+        about = ", ".join(dict.fromkeys(used.get(name, ()))) or "няма договор с него"
+        if row.button(name, icon=":material/edit:", key=f"operator_{i}", help=about):
+            forms.edit_operator(name)
+
+
 def phone_line(today: date) -> None:
     """„Телефон за декември: Впиши“. Показва се, докато месецът не е въведен."""
     month = payments.awaited(ui.store().overrides(), today)
@@ -262,7 +276,7 @@ def phone_line(today: date) -> None:
 
 def month_details(month: str, prop: str | None = None) -> None:
     """Прозорец с всичко зад сумата за един месец: редовете, фактурите, какво липсва."""
-    st.dialog(mm.label(month, full=True).capitalize(), width="medium")(_month_details)(month, prop)
+    ui.window(mm.label(month, full=True).capitalize(), _month_details, month, prop, width="medium")
 
 
 def _month_details(month: str, prop: str | None) -> None:
@@ -337,7 +351,7 @@ def _settled(docs: list[dict], month: str) -> str:
 
 
 def _pdf_button(line, d: dict) -> None:
-    if path := library.locate(d):
-        line.download_button("", path.read_bytes(), file_name=f"{PROVIDERS[d['provider']][1]} {d['number']}.pdf",
+    if ui.has_pdf(d):
+        line.download_button("", lambda: library.read(d), file_name=f"{PROVIDERS[d['provider']][1]} {d['number']}.pdf",
                              mime="application/pdf", icon=":material/picture_as_pdf:", type="tertiary", width=36,
                              help=f"Изтегли № {d['number']}", on_click="ignore", key=f"pdf_{d['id']}")

@@ -69,9 +69,9 @@ def usual(recurring: list[dict], service: str, prop: str, month: str) -> float |
 
 
 def last_month(agreements: list[dict], service: str, prop: str, today: date) -> str:
-    """Докъде стигат месеците за въвеждане: до края на последния договор. Без крайна дата: до края на идната година."""
+    """Докъде стигат месеците: до последната сметка по договора. Без крайна дата: до края на идната година."""
     end = contracts.runs_until(agreements, service, prop)
-    return max(mm.of(today), mm.of(end) if end else f"{today.year + 1}-12")
+    return max(mm.of(today), contracts.last_bill(end) if end else f"{today.year + 1}-12")
 
 
 def beginning(agreements: list[dict], tariffs: list[dict], service: str, prop: str, start: str) -> str:
@@ -103,10 +103,9 @@ def history(service: str, prop: str, recurring: list[dict], overrides: Overrides
     if not starts:
         return {}
 
-    now, end = mm.of(today), contracts.runs_until(agreements, service, prop)
-    until = contracts.last_bill(end) if end else last_month(agreements, service, prop, today)
+    now, until = mm.of(today), last_month(agreements, service, prop, today)
     out = {}
-    for month in mm.span(min(starts), max([now, until, *by_hand])):
+    for month in mm.span(min(starts), max([until, *by_hand])):
         if month in before:
             continue
         tariff, early = tariff_for(tariffs, month) if tariffs else (None, True)

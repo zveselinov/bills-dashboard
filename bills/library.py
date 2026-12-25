@@ -123,6 +123,13 @@ def locate(doc: dict, root: Path = INVOICES_DIR) -> Path | None:
     return None
 
 
+def read(doc: dict) -> bytes:
+    """Самият PDF, в мига, в който го поискат."""
+    if path := locate(doc):
+        return path.read_bytes()
+    raise FileNotFoundError(f"PDF-ът на № {doc['number']} го няма в папката")
+
+
 def problem(root: Path = INVOICES_DIR) -> str | None:
     """Защо в папката не може да се пише, или None. Проверява се с истински файл: правата лъжат в LXC, NFS и SMB.
 

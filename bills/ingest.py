@@ -106,9 +106,9 @@ def _row(root: Path, rel: str, status: str, bill: Bill | dict | None = None, mes
     return rel, f"{info.st_size}:{info.st_mtime_ns}", status, _key(bill) if bill else "", message
 
 
-def unread(store: Store, root: Path = INVOICES_DIR) -> tuple[list[str], set[str]]:
-    """(нови или сменени файлове, вече изчезнали). Не отваря нито един PDF, затова е евтино."""
-    found, known = library.pdfs(root), store.files()
+def unread(store: Store, found: dict[str, str]) -> tuple[list[str], set[str]]:
+    """(нови или сменени файлове, вече изчезнали). found: списъкът на папката, виж library.pdfs()."""
+    known = store.files()
     fresh = [rel for rel, stamp in found.items() if stamp and known.get(rel, {}).get("stamp") != stamp]
     return fresh, known.keys() - found.keys()
 
@@ -117,7 +117,7 @@ def scan(store: Store, progress: Progress | None = None, root: Path = INVOICES_D
     """Прочита новото в папката: нови фактури, преместени и презаписани файлове."""
     results = []
     with _alone(store):
-        fresh, gone = unread(store, root)
+        fresh, gone = unread(store, library.pdfs(root))
         owners = {d["stored_path"]: d for d in store.documents()}
         rows = []
         for i, rel in enumerate(fresh, 1):
@@ -191,9 +191,8 @@ def _put_away(path: Path, name: str, root: Path) -> str:
     return place
 
 
-def without_pdf(store: Store, root: Path = INVOICES_DIR) -> list[dict]:
-    """Фактурите, чийто файл го няма. С един списък на папката, а не с въпрос за всеки файл: дялът може да е мрежов."""
-    there = library.pdfs(root).keys()
+def without_pdf(store: Store, there: dict[str, str], root: Path = INVOICES_DIR) -> list[dict]:
+    """Фактурите, чийто файл го няма. По списъка на папката, а не с въпрос за всеки файл: дялът може да е мрежов."""
     return [d for d in store.documents() if d["stored_path"] not in there and library.locate(d, root) is None]
 
 

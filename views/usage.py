@@ -14,14 +14,14 @@ t = theme.tokens()
 book, docs = ui.get_ledger(), ui.documents()
 if not book.covered:
     ui.empty_state()
-    st.stop()
+    ui.stop()
 
 names = ui.store().properties()
 prop, months, _ = ui.filters(book)
 chosen = [p for p in names if prop in (None, p) and any((p, s) in book.covered for s in METERED)]
 if not chosen:
     st.info(f"За „{names[prop]}“ няма фактури с потребление. Избери апартамент или „Всички“.")
-    st.stop()
+    ui.stop()
 
 Series = dict[str, float]  # месец -> стойност
 

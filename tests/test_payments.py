@@ -141,11 +141,10 @@ def test_expired_contract_goes_on_until_today():
     assert payments.last_month([old], *PHONE, TODAY) == NOW
 
 
-def test_month_after_the_last_bill_is_empty_but_can_be_written():
-    """Договорът е до 09.01: сметката за януари не е пълна и не се очаква, но поле за нея има."""
-    short = contract(D(2026, 1, 10), D(2027, 1, 9))
-    out = phone(agreements=[short])
-    assert max(out) == "2026-12" and payments.last_month([short], *PHONE, TODAY) == "2027-01"
+def test_months_stop_with_the_last_bill():
+    """Договорът е до 09.06: последната сметка е за май. Празно поле за юни само би питало какво да се напише в него."""
+    short = contract(D(2026, 6, 10), D(2027, 6, 9))
+    assert max(phone(agreements=[short])) == payments.last_month([short], *PHONE, TODAY) == "2027-05"
 
 
 def test_amount_entered_after_the_end_expects_nothing_around_it():
@@ -228,6 +227,16 @@ def test_payments_and_dashboard_agree():
             m: p.amount for m, p in out.items() if m <= NOW and p.amount}
 
 
+def test_internet_contract_does_not_erase_the_years_before_it():
+    """Апартаментът е от 2023, договорът за интернет от 2026. Цената, която важи и назад, си остава и за старите години."""
+    where, old = ("internet", "lyulin"), {**NET[0], "valid_from": "2026-01", "backfill": 1}
+    power = {"month": "2023-05", "service": "electricity", "property": "lyulin", "label": "", "amount": 20.0}
+    mine = contract(D(2026, 7, 1), D(2027, 6, 30), where=where)
+    before, after = (ledger.build([], [old], expenses=[power], agreements=a, today=TODAY).rows for a in ([], [mine]))
+    pd.testing.assert_frame_equal(before, after)
+    assert after[after["service"] == "internet"]["month"].min() == "2023-05"
+
+
 # ---------- цената върви с договора ----------
 
 def test_price_is_valid_from_the_first_bill_of_the_contract(store):
@@ -284,6 +293,27 @@ def test_contract_has_as_many_bills_as_months(months):
         assert contracts.term(signed, expires) == months
 
 
+@pytest.mark.parametrize("months", [12, 24])
+def test_start_follows_from_the_end(months):
+    """Пише се само краят. Какъвто и да е той, сметките са точно за толкова месеца."""
+    assert contracts.start_before(D(2027, 4, 15), 24) == D(2025, 4, 16)
+    for i in range(800):
+        expires = D(2027, 1, 1) + timedelta(days=i)
+        signed = contracts.start_before(expires, months)
+        assert len(mm.span(contracts.first_bill(signed), contracts.last_bill(expires))) == months
+        assert contracts.term(signed, expires) == months
+
+
+@pytest.mark.parametrize("signed, following", [
+    (D(2027, 4, 16), True), (D(2027, 4, 1), True), (D(2029, 1, 1), True),    # от деня след края, малко по-рано, след време
+    (D(2025, 4, 16), False), (D(2025, 6, 1), False), (D(2026, 4, 16), False)])
+def test_correction_is_told_from_the_next_contract(signed, following):
+    assert contracts.is_next(CONTRACT, signed) == following
+    assert contracts.is_next(contract(None, D(2027, 4, 15)), signed) == following
+    assert not contracts.is_next(contract(D(2025, 4, 16), None), signed)
+    assert not contracts.is_next(contract(signed, signed + timedelta(days=20)), signed)  # кратък договор, без промяна
+
+
 @pytest.mark.parametrize("months, asked", [
     ({}, "2026-12"),                                # още нищо не е въвеждано: пита само за сега
     ({"_2026_12": 10.0}, None),
@@ -335,6 +365,16 @@ def test_contract_signed_in_advance_starts_on_its_day(store):
     assert not contracts.is_urgent(every, now, TODAY)  # подновен е, няма за какво да напомня
 
 
+def test_contract_with_an_unknown_start_finds_its_place():
+    """Знае се само краят. Договорът пак е след досегашния, а не преди всички, и не го измества, преди да е дошъл."""
+    after, always = contract(None, D(2029, 4, 15), "A1", id=2), contract(None, None, "Vivacom", id=3)
+    every = [after, CONTRACT, always]
+    assert [c["operator"] for c in contracts.history(every, *PHONE)] == ["Vivacom", "Yettel", "A1"]
+    assert contracts.current(every, *PHONE, TODAY) == CONTRACT and contracts.following(every, CONTRACT) == after
+    assert contracts.runs_until(every, *PHONE) == D(2029, 4, 15) and max(phone(agreements=every)) == "2029-04"
+    assert contracts.current([after], *PHONE, TODAY) == after
+
+
 @pytest.mark.parametrize("day, text, urgent", [
     (D(2028, 3, 1), "още 14 месеца", False), (D(2027, 3, 24), "още 90 дни", False), (D(2027, 2, 22), "още 60 дни", True),
     (D(2026, 12, 25), "изтича утре", True), (TODAY, "изтича днес", True), (D(2026, 12, 23), "изтече вчера", True),
@@ -360,10 +400,14 @@ def test_calendar_event():
     assert "SUMMARY:Изтича договорът за телефон с Много Дълго Име\\, ООД" in text.replace("\r\n ", "")
 
 
-@pytest.mark.parametrize("typed, name", [
-    ("yet", "Yettel"), ("А1", "A1"), ("a1 ", "A1"), ("Vivacom", "Vivacom"), ("Булсатком", "Булсатком"), ("v", "Vivacom")])
-def test_operator_is_recognised(typed, name):
-    assert forms.match_operator(typed, list(contracts.OPERATORS)) == name
+@pytest.mark.parametrize("typed, in_the_list, new", [
+    ("yet", "Yettel", "yet"), ("v", "Vivacom", "v"),  # в списъка първите букви стигат, а ново име се пише цялото
+    ("А1", "A1", "A1"), (" a 1", "A1", "A1"), ("VIVACOM", "Vivacom", "Vivacom"),
+    (" Булсатком  ЕАД", "Булсатком ЕАД", "Булсатком ЕАД"), ("друг", forms.OTHER, "друг")])
+def test_operator_is_recognised(typed, in_the_list, new):
+    known = list(contracts.OPERATORS)
+    assert forms.match_operator(typed, [*known, forms.OTHER]) == in_the_list
+    assert contracts.same_operator(typed, known) == new
 
 
 def test_operator_is_part_of_the_name(store):

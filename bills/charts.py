@@ -51,11 +51,49 @@ def _ticks(months: list[str], narrow: bool) -> tuple[list[float], list[str]]:
     return [months.index(m) + 0.01 for m in shown], text
 
 
-def _base(t: Tokens, months: list[str], height: int, *, legend: bool, suffix: str = "",
-          narrow: bool = False) -> go.Figure:
-    fig = go.Figure()
+class Chart:
+    """Графиката се събира като обикновени речници и се дава на Plotly накрая, наведнъж.
+
+    С add_bar() и add_annotation() всяка добавка проверява наново всичко досега и една графика отнема четири пъти повече.
+    """
+
+    def __init__(self, layout: dict):
+        self.layout, self.traces, self.notes, self.shapes = layout, [], [], []
+
+    def bar(self, **trace) -> None:
+        self.traces.append({"type": "bar", **trace})
+
+    def scatter(self, **trace) -> None:
+        self.traces.append({"type": "scatter", **trace})
+
+    def note(self, *, color: str, size: int, **annotation) -> None:
+        self.notes.append({"showarrow": False, "font": dict(color=color, size=size), **annotation})
+
+    def pointer(self, t: Tokens, **annotation) -> None:
+        """Надпис с чертичка до колоната, за която е."""
+        self.note(color=t.ink, size=13, ax=0, showarrow=True, arrowhead=0, arrowwidth=1, arrowcolor=t.muted, standoff=3,
+                  **annotation)
+
+    def vertical(self, x: float, line: dict) -> None:
+        self.shapes.append(dict(type="line", x0=x, x1=x, xref="x", y0=0, y1=1, yref="y domain", line=line))
+
+    def horizontal(self, y: float, line: dict) -> None:
+        self.shapes.append(dict(type="line", x0=0, x1=1, xref="x domain", y0=y, y1=y, yref="y", line=line))
+
+    def beginning(self, t: Tokens, at: int, text: str, left: bool, **annotation) -> None:
+        """Линия преди месеца и какво започва с него. Текстът сочи към средата, за да не се удря в крайните числа."""
+        self.vertical(at - 0.5, dict(color=t.axis, width=1))
+        self.note(color=t.muted, size=13, x=at - 0.5, y=1, yref="paper", text=text, yanchor="top",
+                  xanchor="left" if left else "right", xshift=6 if left else -6, **annotation)
+
+    def figure(self) -> go.Figure:
+        more = {name: made for name, made in (("annotations", self.notes), ("shapes", self.shapes)) if made}
+        return go.Figure(data=self.traces, layout=self.layout | more)
+
+
+def _base(t: Tokens, months: list[str], height: int, *, legend: bool, suffix: str = "", narrow: bool = False) -> Chart:
     vals, text = _ticks(months, narrow or is_phone())
-    fig.update_layout(
+    return Chart(dict(
         height=height, margin=dict(l=8, r=8, t=34 if legend else 12, b=8),
         paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
         font=dict(family="'Sofia Sans', system-ui, sans-serif", size=14, color=t.muted),
@@ -69,8 +107,7 @@ def _base(t: Tokens, months: list[str], height: int, *, legend: bool, suffix: st
                    showgrid=False, showline=False, showspikes=False, automargin=True),
         yaxis=dict(fixedrange=True, gridcolor=t.grid, gridwidth=1, zerolinecolor=t.axis, zerolinewidth=1,
                    ticksuffix=suffix, separatethousands=True, automargin=True, nticks=6),
-    )
-    return fig
+    ))
 
 
 def _bar_width(n: int) -> float:
@@ -118,45 +155,43 @@ def monthly_stack(t: Tokens, df: pd.DataFrame, months: list[str], *, height: int
     missing: dict[str, list[Ghost]] = {}
     for g in ghosts:
         missing.setdefault(g.month, []).append(g)
-    fig = _base(t, months, height, legend=True, suffix=f"{NBSP}€", narrow=narrow)
+    chart = _base(t, months, height, legend=True, suffix=f"{NBSP}€", narrow=narrow)
     pivot = (df.assign(group=df["service"].map(stack_group))
              .pivot_table(index="month", columns="group", values="amount", aggfunc="sum")
              .reindex(months).fillna(0.0))
     opacity = [0.4 if m in faded else 1.0 for m in months]
+    clicked = {state: {"marker": {"opacity": 1}} for state in ("selected", "unselected")}  # кликът не избледнява другите
     highest = y_max or float(pivot.clip(lower=0).sum(axis=1).max()) or 1.0
     for key, name in STACK:
         if key not in pivot or not pivot[key].abs().sum():
             continue
         ys = _drawn(pivot[key], highest)
-        fig.add_bar(
-            name=name, x=_names(months), y=ys, width=_bar_width(len(months)),
-            marker=dict(color=getattr(t, key), opacity=opacity, line=_gap(t, months, ys, highest)),
-            customdata=[eur(v) for v in pivot[key]],
-            hovertemplate="<b>%{customdata}</b>  " + name + "<extra></extra>",
-        )
+        chart.bar(name=name, x=_names(months), y=ys, width=_bar_width(len(months)),
+                  marker=dict(color=getattr(t, key), opacity=opacity, line=_gap(t, months, ys, highest)),
+                  customdata=[eur(v) for v in pivot[key]],
+                  hovertemplate="<b>%{customdata}</b>  " + name + "<extra></extra>", **clicked)
     totals = pivot.sum(axis=1)
     tops = pivot.clip(lower=0).sum(axis=1)
     for key, name in STACK:
         expected = {m: sum(g.amount or 0.0 for g in gs if stack_group(g.service) == key) for m, gs in missing.items()}
         if any(expected.values()):
-            fig.add_bar(name=name, x=_names(months), y=[expected.get(m) or None for m in months], hoverinfo="skip",
-                        width=_bar_width(len(months)), marker=_hatched(getattr(t, key)), showlegend=False)
+            chart.bar(name=name, x=_names(months), y=[expected.get(m) or None for m in months], hoverinfo="skip",
+                      width=_bar_width(len(months)), marker=_hatched(getattr(t, key)), showlegend=False, **clicked)
             tops = tops.add(pd.Series(expected), fill_value=0.0).reindex(months)
     # Невидими точки: дават реда „Общо“ в подсказката
-    fig.add_scatter(
+    chart.scatter(
         x=_names(months), y=tops, mode="markers", marker=dict(size=1, opacity=0), showlegend=False, name="Общо",
         customdata=[[eur(totals[m]), "".join(f"<br><b>{f'около {eur(g.amount)}' if g.amount else '?'}</b>  {g.name}, "
                                              f"{'чака се' if g.awaited else 'липсва'}" for g in missing.get(m, ()))]
                     for m in months],
         hovertemplate="<b>%{customdata[0]}</b>  Общо%{customdata[1]}<extra></extra>",
     )
-    fig.update_traces(selected_marker_opacity=1, unselected_marker_opacity=1, selector=dict(type="bar"))
     labelled = {months[-1], totals.idxmax()}
     if is_phone() and totals.idxmax() == mm.add(months[-1], -1):
         labelled = {months[-1]}  # две числа над съседни колони не се побират
     for m in labelled:
-        fig.add_annotation(x=mm.label(m, full=True), y=tops[m], text=f"<b>{num(totals[m], 0)}{NBSP}€</b>",
-                           showarrow=False, yshift=12, font=dict(color=t.ink, size=14))
+        chart.note(x=mm.label(m, full=True), y=tops[m], text=f"<b>{num(totals[m], 0)}{NBSP}€</b>", yshift=12, color=t.ink,
+                   size=14)
     absent = [g for g in ghosts if not g.awaited]
     apart = "<br>" if narrow or is_phone() else " "
     notes: dict[str, list[str]] = {}  # месец -> какво пише над него
@@ -172,32 +207,21 @@ def monthly_stack(t: Tokens, df: pd.DataFrame, months: list[str], *, height: int
         at = months.index(middle)
         level = level + 1 if (at - last) / len(months) < 0.14 else 0  # съседните надписи са един над друг
         last = at
-        fig.add_annotation(x=mm.label(middle, full=True), y=tops[middle], ax=0, ay=-34 - 20 * level, showarrow=True,
-                           arrowhead=0, arrowwidth=1, arrowcolor=t.muted, standoff=3,
-                           yshift=22 if middle in labelled else 0, font=dict(color=t.ink, size=13),
-                           text="<br>".join(texts))
+        chart.pointer(t, x=mm.label(middle, full=True), y=tops[middle], ay=-34 - 20 * level, text="<br>".join(texts),
+                      yshift=22 if middle in labelled else 0)
     for m, text in marks.items():
         if m in months[1:]:
-            at = months.index(m) - 0.5
-            left = at < len(months) / 2  # текстът сочи към средата, за да не се удря в крайните числа
-            fig.add_vline(x=at, line=dict(color=t.axis, width=1))
-            fig.add_annotation(x=at, y=1, yref="paper", text=text, showarrow=False, yanchor="top",
-                               xanchor="left" if left else "right", xshift=6 if left else -6,
-                               font=dict(color=t.muted, size=13))
-    if average:
-        _reference(fig, t, average, f"средно<br>{num(average, 0)}{NBSP}€")
+            at = months.index(m)
+            chart.beginning(t, at, text, left=at - 0.5 < len(months) / 2)
+    if average:  # пунктирана линия; името и числото са вдясно от графиката, за да не лягат върху колона
+        chart.horizontal(average, dict(color=t.muted, width=1.5, dash="6px,4px"))
+        chart.note(x=1, xref="paper", y=average, text=f"средно<br>{num(average, 0)}{NBSP}€", xanchor="left",
+                   yanchor="middle", xshift=6, align="left", color=t.muted, size=13)
+        chart.layout["margin"]["r"] = 70
     top = y_max if y_max is not None else float(tops.max() or 1) * 1.16
     low = y_min if y_min is not None else min(0.0, float(pivot.clip(upper=0).sum(axis=1).min()) * 1.3)
-    fig.update_yaxes(range=[low, top])
-    return fig
-
-
-def _reference(fig: go.Figure, t: Tokens, value: float, text: str) -> None:
-    """Пунктирана линия; името и числото стоят вдясно от графиката, за да не лягат върху колона."""
-    fig.add_hline(y=value, line=dict(color=t.muted, width=1.5, dash="6px,4px"))
-    fig.add_annotation(x=1, xref="paper", y=value, text=text, showarrow=False, xanchor="left", yanchor="middle",
-                       xshift=6, align="left", font=dict(color=t.muted, size=13))
-    fig.update_layout(margin_r=70)
+    chart.layout["yaxis"]["range"] = [low, top]
+    return chart.figure()
 
 
 def bars(t: Tokens, months: list[str], series: list[tuple[str, dict[str, float], str]], unit: str, digits: int = 0,
@@ -211,47 +235,45 @@ def bars(t: Tokens, months: list[str], series: list[tuple[str, dict[str, float],
     told(месец): още редове в подсказката, например сумата.
     y_max и roomy (място за легенда, дори да я няма): две графики една до друга са с еднаква скала.
     """
-    fig = _base(t, months, height, legend=roomy or len(series) + bool(line) > 1)
+    chart = _base(t, months, height, legend=roomy or len(series) + bool(line) > 1)
     totals = {m: sum(v.get(m) or 0 for _, v, _ in series) for m in months}
     peak = y_max or max(totals.values(), default=0) or 1.0
     for name, values, color in series:
         ys = [values.get(m) or None for m in months]
-        fig.add_bar(name=name, x=_names(months), y=ys, width=_bar_width(len(months)),
-                    showlegend=len(series) + bool(line) > 1, marker=dict(color=color, line=_gap(t, months, ys, peak)),
-                    customdata=[f"{num(v, digits)}{NBSP}{unit}" if v is not None else "няма данни" for v in ys],
-                    hovertemplate="<b>%{customdata}</b>  " + name + "<extra></extra>")
+        chart.bar(name=name, x=_names(months), y=ys, width=_bar_width(len(months)),
+                  showlegend=len(series) + bool(line) > 1, marker=dict(color=color, line=_gap(t, months, ys, peak)),
+                  customdata=[f"{num(v, digits)}{NBSP}{unit}" if v is not None else "няма данни" for v in ys],
+                  hovertemplate="<b>%{customdata}</b>  " + name + "<extra></extra>")
     if line:
         name, values = line
         ys = [values.get(m) for m in months]
-        fig.add_scatter(name=name, x=_names(months), y=ys, mode="lines", line=dict(color=t.ink, width=2, shape="hvh"),
-                        customdata=[f"{num(v, digits)}{NBSP}{unit}" if v is not None else "няма данни" for v in ys],
-                        hovertemplate="<b>%{customdata}</b>  " + name + "<extra></extra>")
+        chart.scatter(name=name, x=_names(months), y=ys, mode="lines", line=dict(color=t.ink, width=2, shape="hvh"),
+                      customdata=[f"{num(v, digits)}{NBSP}{unit}" if v is not None else "няма данни" for v in ys],
+                      hovertemplate="<b>%{customdata}</b>  " + name + "<extra></extra>")
     missing = {m: v for m, v in (ghosts or {}).items() if m in months}
     if missing:
-        fig.add_bar(name="без фактура", x=_names(months), y=[missing.get(m) for m in months],
-                    width=_bar_width(len(months)), marker=_hatched(series[0][2]), showlegend=False,
-                    customdata=[f"{num(missing[m], digits)}{NBSP}{unit}" if m in missing else "" for m in months],
-                    hovertemplate="<b>%{customdata}</b>  по уреда, фактурата липсва<extra></extra>")
+        chart.bar(name="без фактура", x=_names(months), y=[missing.get(m) for m in months],
+                  width=_bar_width(len(months)), marker=_hatched(series[0][2]), showlegend=False,
+                  customdata=[f"{num(missing[m], digits)}{NBSP}{unit}" if m in missing else "" for m in months],
+                  hovertemplate="<b>%{customdata}</b>  по уреда, фактурата липсва<extra></extra>")
     tops = {m: totals[m] + missing.get(m, 0.0) for m in months}
     for run in _runs(list(missing)):
         middle = run[len(run) // 2]
-        fig.add_annotation(x=mm.label(middle, full=True), y=tops[middle], text="липсва<br>фактура", ax=0, ay=-34,
-                           showarrow=True, arrowhead=0, arrowwidth=1, arrowcolor=t.muted, standoff=3,
-                           font=dict(color=t.ink, size=13))
+        chart.pointer(t, x=mm.label(middle, full=True), y=tops[middle], text="липсва<br>фактура", ay=-34)
     known = [m for m in months if any(m in v for _, v, _ in series)]
     if told:  # невидими точки, само за подсказката
-        fig.add_scatter(x=_names(months), y=[totals[m] if m in known else None for m in months], mode="markers",
-                        marker=dict(size=1, opacity=0), showlegend=False, name="",
-                        customdata=[told(m) if m in known else "" for m in months],
-                        hovertemplate="%{customdata}<extra></extra>")
+        chart.scatter(x=_names(months), y=[totals[m] if m in known else None for m in months], mode="markers",
+                      marker=dict(size=1, opacity=0), showlegend=False, name="",
+                      customdata=[told(m) if m in known else "" for m in months],
+                      hovertemplate="%{customdata}<extra></extra>")
     if label and len(months) <= (12 if is_phone() else 14):
         for m in known:
             if m not in missing:
-                fig.add_annotation(x=mm.label(m, full=True), y=max(totals[m], 0), text=f"<b>{label(totals[m])}</b>",
-                                   showarrow=False, yshift=12, font=dict(color=t.ink, size=11 if is_phone() else 13))
+                chart.note(x=mm.label(m, full=True), y=max(totals[m], 0), text=f"<b>{label(totals[m])}</b>", yshift=12,
+                           color=t.ink, size=11 if is_phone() else 13)
     highest = y_max or max([*tops.values(), *(line[1].values() if line else [])], default=0) or 1
-    fig.update_yaxes(range=[min(0, *totals.values()) * 1.2, highest * 1.18])
-    return fig
+    chart.layout["yaxis"]["range"] = [min(0, *totals.values()) * 1.2, highest * 1.18]
+    return chart.figure()
 
 
 def payments(t: Tokens, paid: dict[str, Payment], marks: dict[str, str], *, height: int = 300) -> go.Figure:
@@ -260,15 +282,15 @@ def payments(t: Tokens, paid: dict[str, Payment], marks: dict[str, str], *, heig
     marks: месец -> операторът, с когото започва нов договор.
     """
     months = mm.span(min(paid), max(paid))
-    fig = _base(t, months, height, legend=True, suffix=f"{NBSP}€")
+    chart = _base(t, months, height, legend=True, suffix=f"{NBSP}€")
     known = {m: p for m, p in paid.items() if p.source in ("manual", "excel")}
     top = max(p.amount for p in paid.values()) or 1.0
     width = _bar_width(len(months))
 
     def bar(name: str, values: dict[str, float], marker: dict) -> None:
         if any(values.values()):
-            fig.add_bar(name=name, x=_names(months), y=[values.get(m) or None for m in months], width=width,
-                        marker=marker, hoverinfo="skip")
+            chart.bar(name=name, x=_names(months), y=[values.get(m) or None for m in months], width=width, marker=marker,
+                      hoverinfo="skip")
 
     base = {m: p.amount - p.extra for m, p in known.items()}
     bar("Платено", base, dict(color=t.fixed, line=_gap(t, months, [base.get(m) for m in months], top)))
@@ -282,32 +304,29 @@ def payments(t: Tokens, paid: dict[str, Payment], marks: dict[str, str], *, heig
         what = {"manual": "платено", "excel": "от стария Excel"}.get(p.source, "по договор, още не е въведено")
         return f"<b>{eur(p.amount)}</b>  {what}" + (f"<br><b>{eur(p.extra)}</b>  над договора" if p.extra >= 0.01 else "")
 
-    fig.add_scatter(x=_names(months), y=[paid[m].amount if m in paid else 0 for m in months], mode="markers",
-                    marker=dict(size=1, opacity=0), showlegend=False, customdata=[told(m) for m in months],
-                    hovertemplate="%{customdata}<extra></extra>")
+    chart.scatter(x=_names(months), y=[paid[m].amount if m in paid else 0 for m in months], mode="markers",
+                  marker=dict(size=1, opacity=0), showlegend=False, customdata=[told(m) for m in months],
+                  hovertemplate="%{customdata}<extra></extra>")
     highest = max(paid, key=lambda m: (paid[m].amount, m))
     for m in {highest, max(paid)}:
-        fig.add_annotation(x=mm.label(m, full=True), y=paid[m].amount, text=f"<b>{num(paid[m].amount)}</b>",
-                           showarrow=False, yshift=12, font=dict(color=t.ink, size=14))
+        chart.note(x=mm.label(m, full=True), y=paid[m].amount, text=f"<b>{num(paid[m].amount)}</b>", yshift=12, color=t.ink,
+                   size=14)
     for m, operator in marks.items():
-        at = months.index(m) - 0.5
-        left = at < len(months) * 0.7
-        fig.add_vline(x=at, line=dict(color=t.axis, width=1))
-        fig.add_annotation(x=at, y=1, yref="paper", text=operator, showarrow=False, yanchor="top", align="left",
-                           xanchor="left" if left else "right", xshift=6 if left else -6, font=dict(color=t.muted, size=13))
-    fig.update_yaxes(range=[0, top * 1.3])
-    return fig
+        at = months.index(m)
+        chart.beginning(t, at, operator, left=at - 0.5 < len(months) * 0.7, align="left")
+    chart.layout["yaxis"]["range"] = [0, top * 1.3]
+    return chart.figure()
 
 
 def lines(t: Tokens, months: list[str], series: list[tuple[str, dict[str, float], str]], unit: str, digits: int = 2, *,
           height: int = 300, steps: bool = False) -> go.Figure:
     """Цена по месеци. steps=True за тарифа, която се сменя наведнъж."""
-    fig = _base(t, months, height, legend=len(series) > 1, narrow=True)
+    chart = _base(t, months, height, legend=len(series) > 1, narrow=True)
     everything = [v for _, values, _ in series for m, v in values.items() if m in months]
     for name, values, color in series:
         ys = [values.get(m) for m in months]
         known = [i for i, v in enumerate(ys) if v is not None]
-        fig.add_scatter(
+        chart.scatter(
             name=name, x=_names(months), y=ys, mode="lines+markers", connectgaps=False, showlegend=len(series) > 1,
             line=dict(color=color, width=2, shape="hvh" if steps else "linear"),
             marker=dict(size=[9 if i in known[-1:] else 5 for i in range(len(months))], color=color,
@@ -317,14 +336,13 @@ def lines(t: Tokens, months: list[str], series: list[tuple[str, dict[str, float]
         if known:
             last = known[-1]
             falling = len(known) > 1 and round(ys[known[-2]] - ys[last], digits) > 0  # под точката, ако линията идва отгоре
-            fig.add_annotation(x=mm.label(months[last], full=True), y=ys[last], text=f"<b>{num(ys[last], digits)}</b>",
-                               showarrow=False, xanchor="right", xshift=6, yshift=-18 if falling else 16,
-                               font=dict(color=t.ink, size=14))
+            chart.note(x=mm.label(months[last], full=True), y=ys[last], text=f"<b>{num(ys[last], digits)}</b>",
+                       xanchor="right", xshift=6, yshift=-18 if falling else 16, color=t.ink, size=14)
     if everything:
         lo, hi = min(everything), max(everything)
         pad = (hi - lo) * 0.25 or hi * 0.1 or 1
-        fig.update_yaxes(range=[lo - pad * 1.4, hi + pad * 1.4], tickformat=f",.{digits}f", nticks=5)
-    return fig
+        chart.layout["yaxis"] |= dict(range=[lo - pad * 1.4, hi + pad * 1.4], tickformat=f",.{digits}f", nticks=5)
+    return chart.figure()
 
 
 def years(t: Tokens, by_year: dict[str, dict[str, float]], *, marks: dict[str, str] | None = None,
@@ -334,29 +352,25 @@ def years(t: Tokens, by_year: dict[str, dict[str, float]], *, marks: dict[str, s
     marks: месец от последната година -> какво започва тогава, за да не изглежда като поскъпване.
     """
     names = list(mm.MONTHS_FULL)
-    fig = _base(t, [f"2000-{m:02d}" for m in range(1, 13)], height, legend=True, suffix=f"{NBSP}€")
+    chart = _base(t, [f"2000-{m:02d}" for m in range(1, 13)], height, legend=True, suffix=f"{NBSP}€")
     short = [n[:3] if not is_phone() or i % 3 == 0 else "" for i, n in enumerate(names)]
-    fig.update_xaxes(categoryarray=names, ticktext=short, tickvals=[i + 0.01 for i in range(12)])
+    chart.layout["xaxis"] |= dict(categoryarray=names, ticktext=short, tickvals=[i + 0.01 for i in range(12)])
     styles = [(t.ink, 3, "solid"), (t.muted, 2, "solid"), (t.fixed, 2, "dash"), (t.fixed, 1.5, "dot")]
     for age, year in enumerate(sorted(by_year, reverse=True)[:len(styles)]):
         color, width, dash = styles[age]
         ys = [by_year[year].get(f"{m:02d}") for m in range(1, 13)]
-        fig.add_scatter(name=year, x=names, y=ys, mode="lines+markers", connectgaps=False,
-                        line=dict(color=color, width=width, dash=dash),
-                        marker=dict(color=color, size=7 if age == 0 else 5),
-                        customdata=[eur(v) if v is not None else "" for v in ys],
-                        hovertemplate="<b>%{customdata}</b>  " + year + "<extra></extra>")
+        chart.scatter(name=year, x=names, y=ys, mode="lines+markers", connectgaps=False,
+                      line=dict(color=color, width=width, dash=dash),
+                      marker=dict(color=color, size=7 if age == 0 else 5),
+                      customdata=[eur(v) if v is not None else "" for v in ys],
+                      hovertemplate="<b>%{customdata}</b>  " + year + "<extra></extra>")
         last = max((i for i, v in enumerate(ys) if v is not None), default=None)
         if age == 0 and last is not None:
-            fig.add_annotation(x=names[last], y=ys[last], text=f"<b>{num(ys[last], 0)}{NBSP}€</b>", showarrow=False,
-                               yshift=16, font=dict(color=t.ink, size=14))
+            chart.note(x=names[last], y=ys[last], text=f"<b>{num(ys[last], 0)}{NBSP}€</b>", yshift=16, color=t.ink, size=14)
     for m, text in (marks or {}).items():
-        at = int(m[5:]) - 1.5
-        fig.add_vline(x=at, line=dict(color=t.axis, width=1))
-        fig.add_annotation(x=at, y=1, yref="paper", text=text, showarrow=False, yanchor="top",
-                           xanchor="left" if at < 6 else "right", xshift=6 if at < 6 else -6,
-                           font=dict(color=t.muted, size=13))
+        at = int(m[5:]) - 1
+        chart.beginning(t, at, text, left=at - 0.5 < 6)
     values = [v for months in by_year.values() for v in months.values()]
-    fig.update_yaxes(range=[min(0.0, *values), max(values) * 1.15])
-    fig.update_layout(legend_traceorder="normal")
-    return fig
+    chart.layout["yaxis"]["range"] = [min(0.0, *values), max(values) * 1.15]
+    chart.layout["legend"]["traceorder"] = "normal"
+    return chart.figure()

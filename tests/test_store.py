@@ -1,6 +1,7 @@
 """Качване, архив, партиди и начални данни."""
 import io
 import json
+import os
 import re
 import sqlite3
 import zipfile
@@ -145,6 +146,51 @@ def test_tax_items_are_edited_one_by_one(store):
     assert [i["label"] for i in store.taxes()] == ["Жилище и гараж"]
     with store._db() as db:
         assert db.execute("SELECT COUNT(*) FROM taxes").fetchone()[0] == 1  # сумите си отиват с обекта
+
+
+def test_operators_are_in_the_database(store):
+    assert store.operators() == ["A1", "Vivacom", "Yettel"]
+    store.save_contract("internet", "lyulin", " Булсатком  ", None, D(2027, 6, 30))  # нов: влиза в списъка с договора
+    store.save_contract("phone", "common", "а1", None, D(2027, 6, 30))  # „а“ е на кирилица
+    assert store.operators() == ["A1", "Vivacom", "Yettel", "Булсатком"]
+    assert [c["operator"] for c in store.contracts()] == ["Булсатком", "A1"]
+    assert store.save_operator("vivacom") == "Vivacom" and store.save_operator("Нет 1") == "Нет 1"
+    assert store.delete_operator("Нет 1") and store.delete_operator("Yettel") and not store.delete_operator("A1")
+    assert store.operators() == ["A1", "Vivacom", "Булсатком"]
+
+
+def test_renamed_operator_is_renamed_in_its_contracts(store):
+    store.save_contract("internet", "lyulin", "Булстком", None, D(2027, 6, 30))
+    assert store.save_operator("Булсатком", "Булстком") == "Булсатком"
+    assert store.operators() == ["A1", "Vivacom", "Yettel", "Булсатком"] and store.contracts()[0]["operator"] == "Булсатком"
+    assert store.save_operator("БУЛСАТКОМ", "Булсатком") == "БУЛСАТКОМ"  # сменени са само главните букви
+    store.save_operator("yettel", "БУЛСАТКОМ")  # вече го има: двата стават един
+    assert store.operators() == ["A1", "Vivacom", "Yettel"] and store.contracts()[0]["operator"] == "Yettel"
+
+
+def test_deleted_operator_does_not_come_back(store):
+    """Списъкът се зарежда само веднъж, но операторът от договор винаги е в него: и след връщане към стара версия."""
+    store.delete_operator("A1")
+    with sqlite3.connect(store.path) as db:
+        db.execute("INSERT INTO contracts (service, property, operator) VALUES ('phone', 'common', 'Булсатком')")
+    assert Store(store.path).operators() == ["Vivacom", "Yettel", "Булсатком"]
+
+
+def test_reads_come_from_memory_until_something_changes(store, monkeypatch):
+    store.set_tariff("phone", "common", 10.0, "month", "2026-01")
+    opened, real = [], sqlite3.connect
+    monkeypatch.setattr(sqlite3, "connect", lambda *a, **k: opened.append(a) or real(*a, **k))
+    first = [store.recurring() for _ in range(5)][-1]
+    assert len(opened) == 1
+    first[0]["amount"] = 99.0  # променен отговор не разваля следващия
+    assert store.recurring()[0]["amount"] == 10.0
+    monkeypatch.setattr(type(store.path), "stat", lambda path, **k: os.stat_result([0] * 10))  # часът на файла не мърда
+    for amount in (11.0, 11.5):
+        store.set_tariff("phone", "common", amount, "month", "2026-01")
+        assert store.recurring()[0]["amount"] == amount
+    monkeypatch.undo()
+    Store(store.path).set_tariff("phone", "common", 12.0, "month", "2026-01")  # друг процес, например командата от cron
+    assert store.recurring()[0]["amount"] == 12.0
 
 
 @pytest.mark.parametrize("year, since, expected", [

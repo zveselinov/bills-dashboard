@@ -10,11 +10,14 @@ import tempfile
 from collections.abc import Iterable
 from contextlib import contextmanager
 from datetime import date, datetime
+from itertools import count
 from pathlib import Path
 
 from .config import BGN_PER_EUR, COMMON, DB_PATH, DEFAULT_PROPERTIES
-from .contracts import first_bill
+from .contracts import OPERATORS, first_bill, same_operator
 from .pdf import Bill
+
+Revision = tuple[int, int]
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS properties (
@@ -105,6 +108,8 @@ CREATE TABLE IF NOT EXISTS contracts (
     expires TEXT,  -- NULL: без крайна дата
     note TEXT NOT NULL DEFAULT ''
 );
+-- операторите, от които се избира в договора
+CREATE TABLE IF NOT EXISTS operators (name TEXT PRIMARY KEY);
 -- какво вече е прочетено от папката с фактурите; друг отпечатък (stamp) значи нов прочит
 CREATE TABLE IF NOT EXISTS files (
     path TEXT PRIMARY KEY,
@@ -141,8 +146,14 @@ class Store:
     def __init__(self, path: Path = DB_PATH):
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._writes, self._turn = 0, count(1)
+        self._answers: tuple[Revision | None, dict] = None, {}
         with self._db() as db:
+            fresh = not db.execute("SELECT 1 FROM sqlite_master WHERE name = 'operators'").fetchone()
             db.executescript(SCHEMA)
+            if fresh:  # само първия път: изтрит от списъка оператор не се връща
+                db.executemany("INSERT INTO operators VALUES (?)", [(o,) for o in OPERATORS])
+            db.execute("INSERT OR IGNORE INTO operators SELECT operator FROM contracts")
             if "backfill" not in {r["name"] for r in db.execute("PRAGMA table_info(recurring)")}:  # база от v2
                 db.execute("ALTER TABLE recurring ADD COLUMN backfill INTEGER NOT NULL DEFAULT 1")
             self._prices_follow_contracts(db)
@@ -159,15 +170,27 @@ class Store:
             with db:  # commit при успех, rollback при грешка
                 yield db
         finally:
+            if db.total_changes:
+                self._writes = next(self._turn)
             db.close()
 
     def _all(self, sql: str, args: tuple = ()) -> list[dict]:
-        with self._db() as db:
-            return [dict(r) for r in db.execute(sql, args)]
+        """Докато базата не се промени, същият въпрос се отговаря от паметта: една страница пита едно и също до 40 пъти."""
+        now, known = self.revision(), self._answers
+        if known[0] != now:
+            known = self._answers = now, {}
+        answers = known[1]
+        if (sql, args) not in answers:
+            with self._db() as db:
+                answers[sql, args] = db.execute(sql, args).fetchall()
+        return [dict(r) for r in answers[sql, args]]
 
-    def revision(self) -> int:
-        """Сменя се при всеки запис; ключ за кеша."""
-        return self.path.stat().st_mtime_ns
+    def revision(self) -> Revision:
+        """Сменя се при всеки запис; ключ за кеша.
+
+        Часът на файла хваща записите от други процеси. Броячът е за два записа в една и съща милисекунда: часът им е един.
+        """
+        return self.path.stat().st_mtime_ns, self._writes
 
     # ---------- апартаменти ----------
 
@@ -314,9 +337,10 @@ class Store:
 
         Поправеното начало мести и цената, въведена с договора: иначе тя остава от грешния месец.
         """
-        values = (service, prop, operator.strip(), signed and signed.isoformat(), expires and expires.isoformat(),
-                  note.strip())
+        operator = same_operator(operator, self.operators())
+        values = (service, prop, operator, signed and signed.isoformat(), expires and expires.isoformat(), note.strip())
         with self._db() as db:
+            db.execute("INSERT OR IGNORE INTO operators VALUES (?)", (operator,))
             if contract_id is None:
                 db.execute("INSERT INTO contracts (service, property, operator, signed, expires, note) "
                            "VALUES (?, ?, ?, ?, ?, ?)", values)
@@ -339,6 +363,25 @@ class Store:
             db.execute("DELETE FROM contracts WHERE id = ?", (contract_id,))
             if tariff_id is not None:
                 db.execute("DELETE FROM recurring WHERE id = ?", (tariff_id,))
+
+    def operators(self) -> list[str]:
+        return [r["name"] for r in self._all("SELECT name FROM operators ORDER BY name")]
+
+    def save_operator(self, name: str, was: str | None = None) -> str:
+        """Нов оператор, или ново име на досегашния (was) и в договорите му. Връща името, с което е записан."""
+        name = same_operator(name, [o for o in self.operators() if o != was])
+        with self._db() as db:
+            if was is not None:
+                db.execute("UPDATE contracts SET operator = ? WHERE operator = ?", (name, was))
+                db.execute("DELETE FROM operators WHERE name = ?", (was,))
+            db.execute("INSERT OR IGNORE INTO operators VALUES (?)", (name,))
+        return name
+
+    def delete_operator(self, name: str) -> bool:
+        """Само ако няма договор с него."""
+        with self._db() as db:
+            return db.execute("DELETE FROM operators WHERE name = ? AND name NOT IN (SELECT operator FROM contracts)",
+                              (name,)).rowcount > 0
 
     # ---------- постоянни разходи ----------
 

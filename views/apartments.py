@@ -11,14 +11,14 @@ t = theme.tokens()
 book = ui.get_ledger()
 if book.rows.empty:
     ui.empty_state()
-    st.stop()
+    ui.stop()
 
 names = ui.store().properties()
 _, months, _ = ui.filters(book, apartments=False)
 apartments = [p for p in names if p != COMMON and not book.select(p, months).empty]
 if not apartments:
     st.info("Няма разходи по апартаменти за този период.")
-    st.stop()
+    ui.stop()
 
 # ---------- една и съща скала, иначе сравнението лъже ----------
 

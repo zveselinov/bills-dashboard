@@ -182,8 +182,9 @@ table.b-table tr.sum td {{ font-weight: 700; border-top: 1px solid {t.axis}; }}
 .b-legend span {{ display: inline-flex; align-items: center; gap: .45rem; }}
 .b-legend i {{ width: 16px; }}
 
-/* поясненията: Streamlit ги прави с прозрачност и в светлата тема са под 4,5:1 */
+/* поясненията: Streamlit ги прави с прозрачност и в светлата тема са под 4,5:1, а на телефон ги реже на два реда */
 [data-testid="stCaptionContainer"], [data-testid="stCardCaption"] {{ opacity: 1; }}
+[data-testid="stCardCaption"], [data-testid="stCardCaption"] * {{ -webkit-line-clamp: unset; }}
 [data-testid="stCaptionContainer"] *, [data-testid="stCardCaption"] * {{ color: {t.muted}; }}
 [data-testid="stCaptionContainer"] code {{ color: {t.ink}; background: {t.grid}; }}
 

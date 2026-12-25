@@ -16,6 +16,7 @@ from collections import defaultdict
 from collections.abc import Collection
 from dataclasses import dataclass, field, replace
 from datetime import date
+from functools import cached_property
 
 import pandas as pd
 
@@ -32,6 +33,7 @@ NEGLIGIBLE = 0.1    # липсваща сметка под 10% от месеца
 TYPICAL_MONTHS = 6  # от колко последни месеца се смята обичайната сума на една сметка
 
 Pair = tuple[str, str]  # (апартамент, услуга)
+Sums = dict[tuple[str | None, str], float]  # (апартамент или None за всички, месец) -> €
 
 
 @dataclass
@@ -75,11 +77,12 @@ class Ledger:
     def is_complete(self, month: str, prop: str | None = None) -> bool:
         """Дошли са всички сметки, които имат значение за сумата.
 
-        Водата понякога идва веднъж на 2-3 месеца. Два липсващи евро не бива да скриват целия месец.
+        Водата понякога идва веднъж на 2-3 месеца. Два липсващи евро не бива да скриват целия месец. Мери се спрямо
+        редовните разходи: до ремонт за хиляди и липсващото парно изглежда дребно.
         """
         missing = self.missing_in(month, prop)
         absent = sum(abs(self.typical.get(pair, 0.0)) for pair in missing)
-        return not missing or absent <= NEGLIGIBLE * (self.total(month, prop) + absent)
+        return not missing or absent <= NEGLIGIBLE * (self._sums[1].get((prop, month), 0.0) + absent)
 
     def comparable(self, month: str, other: str, prop: str | None = None) -> bool:
         """Двата месеца са пълни и имат едни и същи сметки. Иначе разликата е от нова сметка, не от поскъпване."""
@@ -109,25 +112,37 @@ class Ledger:
                 and self.starts[pair[0]] <= months[-1]}
 
     def total(self, month: str, prop: str | None = None) -> float:
-        return float(self.select(prop, [month])["amount"].sum())
+        return self._sums[0].get((prop, month), 0.0)
+
+    @cached_property
+    def _sums(self) -> tuple[Sums, Sums]:
+        """Всичко и само редовното, без еднократните. Едно минаване вместо отделно търсене за всеки месец."""
+        whole, regular = defaultdict(float), defaultdict(float)
+        for prop, month, service, source, amount in zip(
+                *(self.rows[c] for c in ("property", "month", "service", "source", "amount"))):
+            for out in (whole,) if (service, source) == ("other", "manual") else (whole, regular):
+                out[prop, month] += amount
+                out[None, month] += amount
+        return dict(whole), dict(regular)
 
 
 def build(docs: list[dict], recurring: list[dict] = (), overrides: dict | None = None,
           taxes: list[dict] = (), expenses: list[dict] = (), excel: pd.DataFrame | None = None,
           today: date | None = None, agreements: list[dict] = ()) -> Ledger:
-    today = today or date.today()
+    now = mm.of(today or date.today())
+    expenses = [e for e in expenses if e["month"] <= now]  # за бъдещ месец: брои се, когато той дойде
     rows, covered = _metered(docs)
     excel_rows = [] if excel is None or excel.empty else excel.to_dict("records")
 
     metered = {r["month"] for r in rows} | {r["month"] for r in excel_rows if r["service"] in METERED}
     fixed_from = [*(r["valid_from"] for r in recurring), *(month for *_, month in overrides or {})]
     one_off = {e["month"] for e in expenses}
-    first = min(metered | one_off | {r["month"] for r in excel_rows}, default=min(fixed_from, default=mm.of(today)))
-    last = max({max(metered, default=mm.of(today))} | one_off)
+    last = max({max(metered, default=now)} | one_off)
+    first = min(metered | one_off | {r["month"] for r in excel_rows}, default=min([last, *fixed_from]))
     horizon = mm.span(first, last)
 
     starts = {}
-    for r in rows + [x for x in excel_rows if x["service"] in METERED]:
+    for r in rows + [x for x in (*excel_rows, *expenses) if x["service"] in METERED]:
         starts[r["property"]] = min(starts.get(r["property"], r["month"]), r["month"])
     starts[COMMON] = first
     for r in recurring:
@@ -270,6 +285,12 @@ def monthly_amount(tariff: dict) -> float:
     return tariff["amount"] / 12 if tariff["per"] == "year" else tariff["amount"]
 
 
+def price_in(tariffs: list[dict], month: str) -> float:
+    """Редовната сума за месеца; 0, ако разходът още не е започнал."""
+    tariff, early = tariff_for(tariffs, month)
+    return 0.0 if early and not tariff.get("backfill", True) else monthly_amount(tariff)
+
+
 def group_recurring(recurring: list[dict]) -> dict[Pair, list[dict]]:
     groups: dict[Pair, list[dict]] = defaultdict(list)
     for r in recurring:
@@ -286,7 +307,8 @@ def _recurring(recurring: list[dict], overrides: dict, horizon: list[str], start
     for (prop, service), tariffs in groups.items():
         since = first = min((t["valid_from"] for t in tariffs), default=None)
         if tariffs and next(t for t in tariffs if t["valid_from"] == first).get("backfill", True):
-            since = min(first, max(starts[prop], beginnings.get((prop, service), "")))
+            # Апартаментът си има начало. Телефонът няма, затова за него е годината на първия договор
+            since = min(first, max(starts[prop], beginnings.get((prop, service), "") if prop == COMMON else ""))
         for month in horizon:
             if (service, prop, month) in overrides:
                 amount, source = overrides[(service, prop, month)], "manual"
@@ -315,6 +337,20 @@ def tax_amount(item: dict, year: int, since: str | None = None) -> tuple[float |
     if amounts and since is not None and since <= f"{year}-12":
         return amounts[min(amounts)], True
     return None, False
+
+
+def tax_years(items: list[dict], this_year: int) -> list[int]:
+    """Годините за въвеждане: от първата въведена до тази. Щом някоя се попълни, идва и следващата.
+
+    Попълнена е, когато всеки обект има сума за нея. Обект с 0 е без данък и нататък не се чака.
+    """
+    def filled(item: dict, year: int) -> bool:
+        amount, assumed = tax_amount(item, year)
+        return amount == 0 or (amount is not None and not assumed)
+
+    entered = {y for item in items for y in item["amounts"]}
+    full = [y for y in entered if all(filled(item, y) for item in items)]
+    return list(range(min([this_year, *entered]), max([this_year, *entered, *(y + 1 for y in full)]) + 1))
 
 
 def _taxes(items: list[dict], horizon: list[str], starts: dict[str, str]) -> list[dict]:
@@ -357,6 +393,10 @@ def _fill_from_excel(rows: list[dict], excel_rows: list[dict], covered: dict[Pai
 
 
 def _missing(covered: dict[Pair, set[str]], horizon: list[str]) -> dict[str, list[Pair]]:
+    """Месец -> партидите без фактура за него.
+
+    Еднократен разход може да добави и месец, за който още няма нито една фактура: и там липсват всички.
+    """
     out: dict[str, list[Pair]] = defaultdict(list)
     if not covered:
         return {}
@@ -365,7 +405,7 @@ def _missing(covered: dict[Pair, set[str]], horizon: list[str]) -> dict[str, lis
         if not ms:
             continue
         first, last = min(ms), max(ms)
-        expected_until = newest if last >= mm.add(newest, -ACTIVE_MONTHS) else last
+        expected_until = horizon[-1] if last >= mm.add(newest, -ACTIVE_MONTHS) else last
         for month in horizon:
             if first <= month <= expected_until and month not in ms:
                 out[month].append(pair)

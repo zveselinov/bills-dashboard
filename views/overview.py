@@ -13,7 +13,7 @@ t = theme.tokens()
 book, docs = ui.get_ledger(), ui.documents()
 if book.rows.empty:
     ui.empty_state()
-    st.stop()
+    ui.stop()
 
 store, today = ui.store(), date.today()
 names = store.properties()
@@ -21,7 +21,7 @@ prop, months, book = ui.filters(book, services=True)
 rows = book.select(prop, months)
 if rows.empty:
     st.info("За този избор няма разходи.")
-    st.stop()
+    ui.stop()
 month = book.last_complete(prop, months) or rows["month"].max()
 
 

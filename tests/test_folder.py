@@ -50,7 +50,7 @@ def test_new_file_is_filed_and_its_name_is_free_again(store, folder, put):
     put("invoice.pdf", water(2, 10))  # следващият месец сайтът дава същото име
     assert seen(ingest.scan(store, root=folder)) == [("invoice.pdf", "new")]
     assert tree(folder) == ["Вода/2026/2026-09-28_0100000001.pdf", "Вода/2026/2026-10-28_0100000002.pdf"]
-    assert ingest.scan(store, root=folder) == [] and ingest.unread(store, folder) == ([], set())
+    assert ingest.scan(store, root=folder) == [] and ingest.unread(store, library.pdfs(folder)) == ([], set())
 
 
 def test_files_in_subfolders_stay_where_their_owner_put_them(store, folder, put):

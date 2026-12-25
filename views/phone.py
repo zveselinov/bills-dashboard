@@ -84,3 +84,4 @@ if certain:  # преди договора и първата въведена с
                   table, "phone", alt="Платено за телефон по месеци")
 
 panels.contract_history("phone", today)
+panels.operators_card()

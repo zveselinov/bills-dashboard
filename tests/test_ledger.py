@@ -135,6 +135,50 @@ def test_one_off_cost_before_the_first_invoice_is_not_lost(two_flats):
     assert book.months[0] == "2025-11" and amount(book, "2025-11") == 300.0
 
 
+def test_older_bill_written_by_hand_is_not_a_complete_month(two_flats):
+    """Вписана е само водата за ноември 2025. Токът започва от януари, затова дотогава месеците не са пълни."""
+    water = [{"month": "2025-11", "service": "water", "property": "lyulin", "label": "", "amount": 9.0}]
+    book = ledger.build(two_flats, expenses=water, today=TODAY)
+    assert book.starts["lyulin"] == "2025-11" and book.late_services(book.months, "lyulin") == {
+        ("lyulin", "electricity"): "2026-01"}
+    assert "2025" not in insights.by_year(book)
+    assert insights.average_month(book, "lyulin", book.months) == (pytest.approx(20.4), 11)  # само 2026
+
+
+@pytest.mark.parametrize("price", [50.0, 5000.0])
+def test_one_off_cost_does_not_make_an_unfinished_month_complete(two_flats, price):
+    """Ремонт през декември, преди да е дошла нито една фактура за него. Декември още не е „последният пълен месец“."""
+    repair = [{"month": "2026-12", "service": "other", "property": "lyulin", "label": "Ремонт", "amount": price}]
+    plain = ledger.build(two_flats, [plan("phone", "common", 10.0)], today=TODAY)
+    book = ledger.build(two_flats, [plan("phone", "common", 10.0)], expenses=repair, today=TODAY)
+    assert book.months[-1] == "2026-12" and amount(book, "2026-12") == price
+    assert sorted(book.missing_in("2026-12")) == [("lyulin", "electricity"), ("ovcha_kupel", "water")]
+    assert book.last_complete() == plain.last_complete() == "2026-11"
+    assert insights.next_year(book, [], []) == insights.next_year(plain, [], [])
+
+
+@pytest.mark.parametrize("service", ["other", "water"])
+def test_cost_in_the_future_waits_for_its_month(two_flats, service):
+    later = [{"month": "2027-03", "service": service, "property": "lyulin", "label": "", "amount": 50.0}]
+    book = ledger.build(two_flats, expenses=later, today=TODAY)
+    assert book.months[-1] == "2026-11" and not book.missing and 50.0 not in book.rows["amount"].tolist()
+    assert ledger.build([], expenses=later, today=TODAY).months == ["2026-12"]  # нищо друго не е въведено
+    assert ledger.build([], [plan("phone", "common", 10.0, since="2027-02") | {"backfill": 0}], today=TODAY).rows.empty
+
+
+@pytest.mark.parametrize("amounts, this_year, years", [
+    ([], 2026, [2026]), ([{}, {}], 2026, [2026]),
+    ([{2026: 19.0}, {}], 2026, [2026]),                         # едната сума още липсва
+    ([{2026: 19.0}, {2026: 40.0}], 2026, [2026, 2027]),         # попълнена е: идва и 2027
+    ([{2026: 19.0, 2027: 20.0}, {2026: 40.0}], 2026, [2026, 2027]),
+    ([{2026: 19.0, 2027: 20.0}, {2026: 40.0, 2027: 41.0}], 2026, [2026, 2027, 2028]),
+    ([{2026: 19.0}, {2026: 40.0}], 2028, [2026, 2027, 2028]),   # новата година е тук, макар че 2027 е пропусната
+    ([{2026: 19.0, 2027: 0.0}, {2026: 40.0, 2027: 41.0, 2028: 42.0}], 2027, [2026, 2027, 2028, 2029]),  # колата е продадена
+    ([{2026: 19.0}, {2027: 40.0}], 2027, [2026, 2027])])
+def test_next_tax_year_comes_when_the_last_one_is_filled(amounts, this_year, years):
+    assert ledger.tax_years([{"amounts": a} for a in amounts], this_year) == years
+
+
 def test_taxes(two_flats):
     taxes = [{"property": "lyulin", "amounts": {2026: 48.0}}, {"property": "ovcha_kupel", "amounts": {2026: 6.0}}]
     book = ledger.build(two_flats, taxes=taxes, today=TODAY)
@@ -245,6 +289,14 @@ def test_next_year_takes_the_amounts_entered_in_advance(two_flats):
     assert insights.next_year(book, prices, [], overrides=entered) == pytest.approx(plain + 11 * 10 + 25 + 11 * 5)
     assert insights.next_year(book, prices, [], "lyulin", entered) == pytest.approx(
         insights.next_year(book, [], [], "lyulin") + 11 * 5)
+
+
+def test_next_year_counts_a_new_cost_only_from_its_first_month(two_flats):
+    new = plan("other", "common", 5.0, since="2027-03")
+    plain = insights.next_year(ledger.build(two_flats, today=TODAY), [], [])
+    book = ledger.build(two_flats, [new], today=TODAY)
+    assert insights.next_year(book, [{**new, "backfill": 0}], []) == pytest.approx(plain + 9 * 5)  # март – ноември
+    assert insights.next_year(book, [{**new, "backfill": 1}], []) == pytest.approx(plain + 12 * 5)
 
 
 def test_next_year_is_silent_when_heating_covers_only_the_winter(store, load):

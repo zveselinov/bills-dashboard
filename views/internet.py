@@ -46,3 +46,4 @@ with st.card("Колко платих", caption="Пиши направо в ме
     forms.paid_by_month("internet", [("internet", p) for p in shown])
 
 panels.contract_history("internet", today)
+panels.operators_card()

@@ -1,25 +1,42 @@
 """Договори с оператори: с кого са, докога са и кога да напомнят."""
 from __future__ import annotations
 
+from collections.abc import Iterable
 from datetime import date, timedelta
 
 from . import months as mm
 
-OPERATORS = ("A1", "Yettel", "Vivacom")
+OPERATORS = ("A1", "Yettel", "Vivacom")  # с тях започва списъкът; нататък е в базата и се допълва от интерфейса
+LOOKALIKES = str.maketrans("АВЕКМНОРСТХ", "ABEKMHOPCTX")  # „А1“ на кирилица е същият оператор
 REMIND_DAYS = 60       # толкова преди края таблото започва да напомня
 ALARM_DAYS = (30, 7)   # напомнянията във файла за календара
+
+
+def plain(operator: str) -> str:
+    """Името без разликите, които не го правят друг оператор: главни букви, интервали, еднакви букви от двете азбуки."""
+    return "".join(operator.split()).upper().translate(LOOKALIKES)
+
+
+def same_operator(name: str, known: Iterable[str]) -> str:
+    """Както вече е записан: „vivacom“ и „А1“ на кирилица не са нови оператори. Непознатият остава, както е написан."""
+    return next((o for o in known if plain(o) == plain(name)), " ".join(name.split()))
+
+
+def begins(contract: dict) -> date:
+    """Кога започва, за да се подредят. Без въведено начало: година преди края си, а безсрочният е от винаги."""
+    return contract["signed"] or (start_before(contract["expires"], 12) if contract["expires"] else date.min)
 
 
 def history(contracts: list[dict], service: str, prop: str) -> list[dict]:
     """Договорите за една услуга, най-старият е първи."""
     mine = [c for c in contracts if (c["service"], c["property"]) == (service, prop)]
-    return sorted(mine, key=lambda c: (c["signed"] or date.min, c["id"]))
+    return sorted(mine, key=lambda c: (begins(c), c["id"]))
 
 
 def current(contracts: list[dict], service: str, prop: str, today: date) -> dict | None:
     """Последният, който вече е започнал. Изтекъл договор остава текущ, докато не се въведе нов."""
     mine = history(contracts, service, prop)
-    started = [c for c in mine if c["signed"] is None or c["signed"] <= today]
+    started = [c for c in mine if begins(c) <= today]
     return started[-1] if started else (mine[0] if mine else None)
 
 
@@ -53,11 +70,19 @@ def end_after(signed: date, months: int) -> date:
     return mm.later(signed, months) - timedelta(days=1)
 
 
-def beginnings(contracts: list[dict]) -> dict[tuple[str, str], str]:
-    """(апартамент, услуга) -> януари на годината, в която е подписан първият договор.
+def start_before(expires: date, months: int) -> date:
+    """Първият ден на договор за толкова месеца, който свършва тогава: 15.04.2027 - 24 = 16.04.2025."""
+    return mm.later(expires + timedelta(days=1), -months)
 
-    Оттам нататък се смята приетата цена. По-старите години са само въведеното за тях.
-    """
+
+def is_next(contract: dict, signed: date) -> bool:
+    """С това начало вече е следващият договор, а не поправка на този: започва около края му или по-късно."""
+    began, ended = contract["signed"], contract["expires"]
+    return ended is not None and signed > mm.later(ended, -1) and (began is None or signed >= mm.later(began, 1))
+
+
+def beginnings(contracts: list[dict]) -> dict[tuple[str, str], str]:
+    """(апартамент, услуга) -> януари на годината, в която започва първият договор."""
     out: dict[tuple[str, str], str] = {}
     for c in contracts:
         if c["signed"]:

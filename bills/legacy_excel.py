@@ -12,7 +12,6 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
-from openpyxl import load_workbook
 
 from . import library
 from .config import COMMON, EXCEL_DIRS
@@ -38,6 +37,8 @@ def fingerprint(folders: Iterable[Path] = EXCEL_DIRS) -> tuple:
 
 def load(folders: Iterable[Path] = EXCEL_DIRS) -> tuple[pd.DataFrame, list[str]]:
     """Връща (редове, проблеми). Повреден файл не спира останалите."""
+    from openpyxl import load_workbook  # чак когато има какво да се чете: стартът е с една десета по-бърз
+
     records, problems = [], []
     for path in excel_files(folders):
         year = _year_in(path.name)

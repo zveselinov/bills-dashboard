@@ -6,6 +6,9 @@ maxUploadSize = 200
 [browser]
 gatherUsageStats = false
 
+[runner]
+magicEnabled = false
+
 [client]
 toolbarMode = "viewer"
 showErrorDetails = "stacktrace"

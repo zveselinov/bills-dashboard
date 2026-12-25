@@ -4,6 +4,7 @@ from __future__ import annotations
 import re
 import time
 from collections.abc import Callable
+from dataclasses import dataclass, field
 from datetime import date
 from html import escape
 from itertools import zip_longest
@@ -26,11 +27,12 @@ from .config import (
     SERVICES,
     WEEKDAYS,
 )
-from .store import Store
+from .store import Revision, Store
 from .theme import Tokens, service_color
 
 MINUS, NBSP = "\u2212", "\u00a0"
 SCAN_EVERY = 15  # секунди: иначе всеки клик обикаля папката с фактурите
+KEPT = 3         # толкова версии на данните стоят в паметта: всеки запис и всеки нов ден правят нова
 
 
 def is_phone() -> bool:
@@ -118,8 +120,26 @@ def store() -> Store:
     return Store()
 
 
-@st.cache_data(show_spinner=False)
-def _documents(revision: int) -> list[dict]:
+@dataclass
+class Folder:
+    """Какво е видяно в папките при последната проверка. Страниците гледат тук и никога не чакат мрежата."""
+    excel: tuple                                   # старите .xlsx, виж legacy_excel.fingerprint()
+    online: bool = True                            # фактурите се четат
+    problem: str | None = None                     # какво пречи, ако има нещо
+    lost: list[str] = field(default_factory=list)  # номерата на фактурите, чийто PDF го няма
+
+
+@st.cache_resource(show_spinner=False)
+def folder() -> Folder:
+    return Folder(legacy_excel.fingerprint())
+
+
+def has_pdf(doc: dict) -> bool:
+    return folder().online and bool(doc["stored_path"]) and doc["number"] not in folder().lost
+
+
+@st.cache_data(show_spinner=False, max_entries=KEPT)
+def _documents(revision: Revision) -> list[dict]:
     return store().documents()
 
 
@@ -127,21 +147,21 @@ def documents() -> list[dict]:
     return _documents(store().revision())
 
 
-@st.cache_data(show_spinner="Чета Excel архива…")
+@st.cache_data(show_spinner="Чета Excel архива…", max_entries=KEPT)
 def _excel(key: tuple) -> tuple[pd.DataFrame, list[str]]:
     return legacy_excel.load()
 
 
 def excel() -> tuple[pd.DataFrame, list[str]]:
-    return _excel(legacy_excel.fingerprint())
+    return _excel(folder().excel)
 
 
 def excel_enabled() -> bool:
     return store().get_meta("use_excel", "1") == "1"
 
 
-@st.cache_data(show_spinner=False)
-def _ledger(revision: int, excel_key: tuple, today: date) -> ledger.Ledger:
+@st.cache_data(show_spinner=False, max_entries=KEPT)
+def _ledger(revision: Revision, excel_key: tuple, today: date) -> ledger.Ledger:
     s = store()
     return ledger.build(
         s.documents(), s.recurring(), s.overrides(), s.taxes(), s.expenses(),
@@ -149,7 +169,7 @@ def _ledger(revision: int, excel_key: tuple, today: date) -> ledger.Ledger:
 
 
 def _excel_key() -> tuple:
-    return legacy_excel.fingerprint() if excel_enabled() else ()
+    return folder().excel if excel_enabled() else ()
 
 
 def get_ledger() -> ledger.Ledger:
@@ -164,8 +184,8 @@ def payments_of(service: str, prop: str, overrides: payments.Overrides | None = 
         excel()[0] if excel_enabled() else None, s.contracts(), get_ledger().starts.get(prop, ""), date.today())
 
 
-@st.cache_data(show_spinner=False)
-def _missing(revision: int, excel_key: tuple, today: date) -> dict[ledger.Pair, dict[str, gaps.Gap]]:
+@st.cache_data(show_spinner=False, max_entries=KEPT)
+def _missing(revision: Revision, excel_key: tuple, today: date) -> dict[ledger.Pair, dict[str, gaps.Gap]]:
     return gaps.find(_ledger(revision, excel_key, today), _documents(revision), today)
 
 
@@ -180,51 +200,92 @@ def missing_invoices(book: ledger.Ledger, months: list[str], prop: str | None = 
     return [g for g in without_invoice(book, months, prop) if not g.awaited]
 
 
-def import_with_progress(action, waiting: int, doing: str = "Чета") -> list[ingest.Result]:
+def import_with_progress(action, waiting: int, doing: str = "Чета", place=st) -> list[ingest.Result]:
     """action(progress) обработва файловете; лентата показва докъде е стигнало."""
-    bar = st.progress(0.0, text=f"{doing}: {count(waiting, 'файл', 'файла')}")
+    bar = place.progress(0.0, text=f"{doing}: {count(waiting, 'файл', 'файла')}")
     results = action(lambda i, n, name: bar.progress(i / n, text=f"{doing} {i} от {n}: {name}"))
     bar.empty()
     return results
 
 
-def housekeeping() -> None:
-    """При отваряне: начални данни (веднъж), копие на базата (веднъж на ден), новото в папката с фактурите."""
+def prepare() -> None:
+    """Преди страницата: началните данни (веднъж) и мястото за съобщенията за папката."""
     try:
         store().load_seed(SEED_FILE)
     except (ValueError, KeyError) as exc:  # сгрешен JSON; таблото пак трябва да се отвори
         st.warning(f"Началните данни в {SEED_FILE} не се четат: {exc}")
+    st.session_state["notice"] = st.empty()
+    _tell(folder().problem)
+    if not documents():  # първо отваряне: няма какво да се покаже, преди да се прочете папката
+        housekeeping()
+
+
+def _tell(problem: str | None) -> None:
+    if problem:
+        st.session_state["notice"].error(problem, icon=":material/folder_off:")
+    else:
+        st.session_state["notice"].empty()
+
+
+def housekeeping() -> None:
+    """Копие на базата (веднъж на ден) и новото в папката с фактурите.
+
+    Чак след страницата: папката може да е на заспал NAS, който отговаря след секунди, а сумите са в базата.
+    """
     state = st.session_state
-    if time.monotonic() - state.get("folder_checked", -SCAN_EVERY) >= SCAN_EVERY:
-        state["folder_problem"] = _tidy_folder()
-        state["folder_checked"] = time.monotonic()
-    if state["folder_problem"]:
-        st.error(state["folder_problem"], icon=":material/folder_off:")
+    if time.monotonic() - state.get("folder_checked", -SCAN_EVERY) < SCAN_EVERY:
+        return
+    seen, before = folder(), (store().revision(), folder().excel)
+    seen.problem = _tidy_folder(seen, state["notice"])
+    seen.excel = legacy_excel.fingerprint()
+    _tell(seen.problem)
+    state["folder_checked"] = time.monotonic()
+    if (store().revision(), seen.excel) != before:
+        st.rerun()
 
 
-def _tidy_folder() -> str | None:
-    """Връща какво пречи на папката с фактурите, ако има нещо. Таблото трябва да се отвори и без нея."""
-    s, online = store(), library.answers()
+def window(title: str, content: Callable, *args, width: str = "small") -> None:
+    """Прозорец. Затворен без „Запази“ забравя написаното: иначе недописаното би чакало там следващия път.
+
+    Папката се проверява чак после, защото презареждането заради нова фактура би го затворило.
+    """
+    st.session_state["folder_checked"] = time.monotonic()
+    st.dialog(title, width=width, on_dismiss="rerun")(content)(*args)
+
+
+def stop() -> None:
+    """Край на страница, която няма какво повече да покаже. Вместо st.stop(), за да се погледне и тогава в папката."""
+    housekeeping()
+    st.stop()
+
+
+def _tidy_folder(seen: Folder, place) -> str | None:
+    """Връща какво пречи на папката с фактурите, ако има нещо. Таблото трябва да се отвори и без нея.
+
+    place: къде се показва докъде е стигнало четенето.
+    """
+    s, seen.online, seen.lost = store(), library.answers(), []
     reason = library.problem()
-    st.session_state["lost_pdfs"] = []
     try:
         copy = s.backup(OLD_BACKUP_DIR if reason else INVOICES_DIR / BACKUP)
         if copy and reason is None:
             library.adopt(copy.parent)
             library.adopt(copy)
-        if not online:
+        if not seen.online:
             return (f"Папката `{INVOICES_DIR}` не отговаря, може би сървърът ѝ е изключен. Сумите са от базата и са "
                     "наред, само PDF-ите ги няма. Качените сега фактури ще отидат там, щом се върне.")
         if reason is None and (waiting := ingest.leftovers()) and (
-                moved := import_with_progress(lambda p: ingest.relocate(s, p), len(waiting), "Премествам")):
+                moved := import_with_progress(lambda p: ingest.relocate(s, p), len(waiting), "Премествам", place)):
             st.toast(f"{count(moved, 'PDF е преместен', 'PDF-а са преместени')} в {INVOICES_DIR}",
                      icon=":material/drive_file_move:", duration="long")
         if old := ingest.outdated(s):  # нова версия на апа знае повече за старите фактури
-            import_with_progress(lambda p: ingest.read_again(s, p, old), len(old), "Прочитам наново")
-        fresh, gone = ingest.unread(s)
-        results = import_with_progress(lambda p: ingest.scan(s, p), len(fresh)) if fresh or gone else []
-        lost = ingest.without_pdf(s)
+            import_with_progress(lambda p: ingest.read_again(s, p, old), len(old), "Прочитам наново", place)
+        there = library.pdfs()
+        fresh, gone = ingest.unread(s, there)
+        results = import_with_progress(lambda p: ingest.scan(s, p), len(fresh), place=place) if fresh or gone else []
+        lost = ingest.without_pdf(s, library.pdfs() if results else there)
     except OSError as exc:
+        seen.online = False
         return f"Папката `{INVOICES_DIR}` не се чете: {exc.strerror or exc}"
     if results := [r for r in results if r.status != ingest.KNOWN]:
         st.session_state["last_import"] = results
@@ -234,9 +295,9 @@ def _tidy_folder() -> str | None:
     if reason:
         stay = "" if INVOICES_DIR == OLD_ARCHIVE_DIR else f" Дотогава фактурите са в `{OLD_ARCHIVE_DIR}`."
         return f"Апът не може да пише в `{INVOICES_DIR}`: {reason}.{stay}"
+    seen.lost = [d["number"] for d in lost]
     if lost and len(lost) == len(documents()):
         return f"В `{INVOICES_DIR}` няма нито един от {len(lost)} PDF-а. Закачен ли е дискът?"
-    st.session_state["lost_pdfs"] = [d["number"] for d in lost]
     return None
 
 
@@ -425,6 +486,12 @@ def recurring_label(service: str, prop: str | None, month: str) -> str:
 def pair_name(prop: str, service: str, names: dict[str, str], only: str | None = None) -> str:
     """„Вода, Люлин“; името на апартамента отпада, когато е избран само един."""
     return service_name(service) if only or prop == COMMON else f"{service_name(service)}, {names[prop]}"
+
+
+def contract_subject(contract: dict) -> str:
+    """За какво е договорът: „Телефон“, „Интернет Люлин“."""
+    where = "" if contract["property"] == COMMON else f" {store().properties()[contract['property']]}"
+    return SERVICES[contract["service"]] + where
 
 
 def estimate(run: list[gaps.Gap]) -> str:
