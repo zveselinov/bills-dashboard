@@ -92,6 +92,55 @@ def test_cost_that_starts_later_is_not_paid_yet(store):
     assert [c.monthly for c in insights.fixed_costs(store.recurring(), [], "2026-12")] == [3.0, 0.0]
 
 
+NET = ("internet", "ovcha_kupel")
+
+
+@pytest.fixture
+def next_contract_only(store):
+    """Два договора поред, а цената е въведена само за втория: от януари 2027, „не и преди това“."""
+    store.save_contract(*NET, "Нет", date(2026, 9, 1), date(2026, 12, 14))
+    store.save_contract(*NET, "Нет", date(2026, 12, 15), date(2027, 5, 14))
+    store.set_tariff(*NET, 5.0, "month", "2027-01", 50)
+
+    def cost(month: str, *typed: str, amount=5.0) -> insights.FixedCost:
+        overrides = {(*NET, m): amount for m in typed}
+        (out,) = insights.fixed_costs(store.recurring(), [], month, store.contracts(), None, overrides)
+        return out
+    return cost
+
+
+@pytest.mark.parametrize("month, typed, amount, shown", [
+    ("2026-12", ("2026-10", "2026-11", "2026-12"), 5.0, (5.0, 60.0, "2026-10", None)),  # платено е, значи го има
+    ("2026-12", ("2026-10", "2026-11"), 5.0, (5.0, 60.0, "2026-10", None)),             # за декември още не е въведено
+    ("2026-12", ("2026-12",), 4.0, (4.0, 48.0, "2026-12", 5.0)),                        # от януари е друга цена
+    ("2026-12", (), 5.0, (5.0, 60.0, "2026-09", None)),                                 # договорът вече тече
+    ("2026-12", ("2026-10",), 4.0, (5.0, 60.0, "2026-09", None)),                       # отпреди два месеца е старо
+    ("2026-08", (), 5.0, (0.0, 0.0, "2027-01", 5.0)),                                   # още не е започнал
+    ("2027-01", ("2026-12",), 4.0, (5.0, 60.0, "2027-01", None))])                      # вече има цена
+def test_running_contract_costs_something_before_its_price_starts(next_contract_only, month, typed, amount, shown):
+    """Горе на „Интернет“ беше само единият апартамент, а другият също си плаща."""
+    c = next_contract_only(month, *typed, amount=amount)
+    assert (c.monthly, c.yearly, c.since, c.upcoming and c.upcoming["amount"]) == shown
+    assert c.contract["operator"] == "Нет"
+
+
+def test_ended_contract_costs_nothing_until_the_next_price(store):
+    store.save_contract(*NET, "Нет", date(2026, 1, 1), date(2026, 10, 31))
+    store.set_tariff(*NET, 5.0, "month", "2027-03")
+    (cost,) = insights.fixed_costs(store.recurring(), [], "2026-12", store.contracts())
+    assert (cost.monthly, cost.since, cost.upcoming["valid_from"]) == (0.0, "2027-03", "2027-03")
+    (cost,) = insights.fixed_costs(store.recurring(), [], "2026-10", store.contracts())
+    assert (cost.monthly, cost.since) == (5.0, "2026-01")  # дотогава е бил в сила
+
+
+def test_cost_known_only_from_what_was_paid(store):
+    """Без цена и без договор, само въведени месеци: брои се, докато се плаща."""
+    typed = {(*NET, "2026-11"): 7.0, (*NET, "2026-12"): 8.0}
+    (cost,) = insights.fixed_costs([], [], "2026-12", overrides=typed)
+    assert (cost.name, cost.monthly, cost.yearly, cost.since, cost.tariff) == ("Интернет", 8.0, 96.0, "2026-11", None)
+    assert insights.fixed_costs([], [], "2027-02", overrides=typed) == []
+
+
 def test_database_from_the_previous_version_is_upgraded(tmp_path):
     path = tmp_path / "bills.db"
     with sqlite3.connect(path) as db:

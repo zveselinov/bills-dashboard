@@ -32,13 +32,13 @@ DARK = Tokens(
     surface="#1c2126", ink="#edf0f2", muted="#a3adb5", grid="#2c333a", axis="#4a555e",
     water="#338ced", electricity="#d28e05", heating="#d8453a", fixed="#76828c",
     electricity_night="#855c00", hot_water="#cc7db3", urgent="#f0695d",
-    properties=("#9887ef", "#00a888"), common="#76828c",
+    properties=("#9887ef", "#00a888", "#e76624", "#c444ac", "#5d6312"), common="#76828c",
 )
 LIGHT = Tokens(
     surface="#ffffff", ink="#1b2024", muted="#5c6870", grid="#e4e8eb", axis="#bcc5cb",
     water="#257de0", electricity="#e0a100", heating="#d8402f", fixed="#929ea7",
     electricity_night="#8a6300", hot_water="#a2468a", urgent="#c9301f",
-    properties=("#6a4ce2", "#00b894"), common="#929ea7",
+    properties=("#6a4ce2", "#00b894", "#f47230", "#832a68", "#505500"), common="#929ea7",
 )
 
 
@@ -51,7 +51,7 @@ def service_color(t: Tokens, service: str) -> str:
 
 
 def property_color(t: Tokens, key: str, order: list[str]) -> str:
-    """Третият и следващите апартаменти са в неутрален цвят: повече проверени цветове няма."""
+    """По реда на добавяне. Шестият и следващите са в неутрален цвят: повече проверени цветове няма."""
     named = [k for k in order if k != "common"]
     i = named.index(key) if key in named else 99
     return t.properties[i] if i < len(t.properties) else t.common

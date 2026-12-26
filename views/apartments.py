@@ -19,6 +19,7 @@ months = period.months
 apartments = [p for p in names if p != COMMON and not book.select(p, months).empty]
 if not apartments:
     st.info("Няма разходи по апартаменти за този период.")
+    panels.flats_card()
     ui.stop()
 
 # ---------- една и съща скала, иначе сравнението лъже ----------
@@ -55,7 +56,8 @@ for start in range(0, len(apartments), 2):
 # ---------- последният месец, услуга по услуга ----------
 
 month = book.last_complete(None, months)
-left, right = st.columns([1.5, 1], gap="medium")
+# Четири имена вече не се побират в половин страница
+left, right = st.columns([1.5, 1], gap="medium") if len(apartments) <= 3 else (st.container(), st.container())
 if month:
     present = [p for p in apartments if book.total(month, p)]
     cells = book.select(None, [month]).pivot_table(index="service", columns="property", values="amount", aggfunc="sum")
@@ -70,7 +72,7 @@ if month:
     sums = {p: book.total(month, p) for p in present}
     fixed = {p: cells[p].reindex(FIXED).sum() for p in present}
     body.append(["от тях постоянни"] + [f"{num(fixed[p])} <span class='b-muted'>({fixed[p] / sums[p]:.0%})</span>"
-                                        for p in present])
+                                        if fixed[p] else '<span class="b-muted">няма</span>' for p in present])
     body.append(["Общо"] + [num(sums[p]) for p in present])
     with left.card(f"{mm.label(month, full=True).capitalize()}, по услуги"):
         ui.html(ui.table(["€", *(names[p] for p in present)], body, total=True))
@@ -89,3 +91,5 @@ if metered:
     with right.card("Потребление, средно на месец"):
         ui.html(ui.table(["", *(names[p] for p in apartments)], body))
         st.page_link("views/usage.py", label="По месеци и с последните фактури", icon=":material/electric_meter:")
+
+panels.flats_card()

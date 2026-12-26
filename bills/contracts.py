@@ -41,6 +41,13 @@ def current(contracts: list[dict], service: str, prop: str, today: date) -> dict
     return started[-1] if started else (mine[0] if mine else None)
 
 
+def running(contracts: list[dict], service: str, prop: str, month: str) -> dict | None:
+    """Договорът, който действа през месеца. Ако се сменя в средата му, е досегашният."""
+    first, last = mm.bounds(month)
+    return next((c for c in history(contracts, service, prop)
+                 if begins(c) <= last and (c["expires"] is None or c["expires"] >= first)), None)
+
+
 def following(contracts: list[dict], contract: dict) -> dict | None:
     """Вече въведеният следващ договор за същата услуга: подновен предварително, няма за какво да се напомня."""
     mine = history(contracts, contract["service"], contract["property"])

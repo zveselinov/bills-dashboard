@@ -230,69 +230,14 @@ def test_year_over_year_splits_price_and_usage(store, load):
     assert change.from_usage == pytest.approx(50 * 0.13 * 1.2) and change.from_price == pytest.approx(150 * 0.02 * 1.2)
 
 
-def test_upcoming_payments(store, load):
-    load(f.voda("0100000001", D(2026, 10, 16), D(2026, 11, 15), 8, issued=D(2026, 11, 26), due=D(2026, 12, 26),
-                old_balance=-8.67),
-         f.toplo("1600000001", D(2026, 11, 1), D(2026, 11, 30), due=D(2027, 1, 14)),
-         f.toplo("1600000002", D(2026, 10, 1), D(2026, 10, 31), due=D(2026, 12, 15)))
-    due = insights.upcoming(store.documents(), TODAY)
-    assert [d["number"] for d in due] == ["0100000001", "1600000001"]
-    assert due[0]["to_pay_eur"] == pytest.approx(8.13)  # надплатеното се приспада
-    store.set_paid(due[0]["id"], True)
-    assert len(insights.upcoming(store.documents(), TODAY)) == 1
-
-
-def test_overdue_is_shown_only_once_payments_are_marked(store, load):
-    """Който не отбелязва плащанията, не бива всяка минала фактура да му свети като просрочена."""
-    def heat(n, month, due):
-        return f.toplo(f"160000000{n}", *mm.bounds(month), due=due)
-    load(heat(1, "2026-08", D(2026, 11, 30)), heat(2, "2026-09", D(2026, 12, 5)), heat(3, "2026-10", D(2026, 12, 15)),
-         heat(4, "2026-11", D(2027, 1, 14)))
-
-    def shown(today=TODAY):
-        return [d["number"][-1] for d in insights.upcoming(store.documents(), today)]
-    assert shown() == ["4"]
-    (second,) = [d["id"] for d in store.documents() if d["number"].endswith("2")]
-    store.set_paid(second, True)
-    assert shown() == ["3", "4"]  # от първата отбелязана нататък; за по-старата не се знае
-    assert shown(D(2027, 1, 14)) == ["3", "4"] and shown(D(2027, 1, 15)) == ["4"]  # помни се 30 дни
-    assert insights.upcoming(store.documents(), TODAY, "ovcha_kupel") == []
-
-
-def test_first_mark_keeps_the_bills_that_were_due_sooner(store, load):
-    """Парното се плаща първо заради отстъпката. Токът е с по-близък срок и на другия ден не бива да изчезне."""
-    load(f.electrohold("0400000001", D(2026, 11, 1), D(2026, 11, 30), issued=D(2026, 12, 14), due=D(2026, 12, 29)),
-         f.toplo("1600000001", D(2026, 11, 1), D(2026, 11, 30), due=D(2027, 1, 14)))
-    heating = next(d["id"] for d in store.documents() if d["provider"] == "toplofikacia")
-
-    def shown(today):
-        return [d["service"] for d in insights.upcoming(store.documents(), today)]
-    assert shown(D(2026, 12, 30)) == ["heating"]  # още нищо не е отбелязано
-    store.set_paid(heating, True)
-    assert shown(D(2026, 12, 30)) == ["electricity"] and shown(D(2027, 1, 29)) == []
-    assert next(d for d in store.documents() if d["id"] == heating)["paid_on"] == date.today()
-    with store._db() as db:  # отбелязана от по-стара версия: денят не се знае, важи срокът ѝ
-        db.execute("UPDATE documents SET paid = 1 WHERE id = ?", (heating,))
-    assert shown(D(2026, 12, 30)) == [] and shown(D(2026, 12, 29)) == ["electricity"]
-    store.set_paid(heating, False)
-    assert shown(D(2026, 12, 30)) == ["heating"]
-
-
-def test_unpaid_old_balance_is_not_counted_twice(store, load):
-    """Октомври още не е платен и влиза като старо салдо в ноември. Той обаче си има свой ред."""
-    load(f.voda("0100000001", D(2026, 9, 16), D(2026, 10, 15), 8, issued=D(2026, 10, 26), due=D(2026, 12, 24)),
-         f.voda("0100000002", D(2026, 10, 16), D(2026, 11, 15), 8, issued=D(2026, 11, 26), due=D(2026, 12, 26),
-                old_balance=16.8))
-    assert [d["to_pay_eur"] for d in insights.upcoming(store.documents(), TODAY)] == [16.8, 16.8]
-
-
 def test_heating_discount_ends_before_the_due_date(store, load):
-    load(f.toplo("1600000001", D(2026, 11, 1), D(2026, 11, 30), hot=0.5, fee=10.0, due=D(2027, 1, 14)))
-    (bill,) = insights.upcoming(store.documents(), TODAY)
-    assert bill["discount"].until == D(2026, 12, 30) and bill["due_date"] == D(2027, 1, 14)
-    assert bill["discount"].amount == pytest.approx(0.03 * 0.5 * 100 * 1.2)  # без таксата за дялово разпределение
-    (bill,) = insights.upcoming(store.documents(), D(2026, 12, 31))
-    assert bill["discount"] is None
+    load(f.toplo("1600000001", D(2026, 11, 1), D(2026, 11, 30), hot=0.5, fee=10.0, due=D(2027, 1, 14)),
+         f.electrohold("0400000001", D(2026, 11, 1), D(2026, 11, 30), issued=D(2026, 12, 10), due=D(2026, 12, 29)))
+    offers = {d["provider"]: (insights.discount(d), d["due_date"]) for d in store.documents()}
+    offer, due = offers["toplofikacia"]
+    assert offer.until == D(2026, 12, 30) and due == D(2027, 1, 14)
+    assert offer.amount == pytest.approx(0.03 * 0.5 * 100 * 1.2)  # без таксата за дялово разпределение
+    assert offers["electrohold"][0] is None
 
 
 @pytest.fixture
@@ -352,7 +297,7 @@ def test_forecast_can_be_checked_with_a_calculator(two_flats):
     prices = [plan("phone", "common", 10.0), plan("phone", "common", 12.0, since="2027-03"), *RENT]
     taxes = [{"property": "lyulin", "amounts": {2026: 48.0, 2027: 60.0}}]
     book = ledger.build(two_flats, prices, taxes=taxes, today=TODAY)
-    lines = {(x.property, x.service): x for x in insights.forecast(book, prices, taxes)}
+    lines = {(x.property, x.service): x for x in insights.forecast(book, prices, taxes).lines}
     power = lines["lyulin", "electricity"]
     assert {p.name: p.qty for p in power.parts} == {"day": 1100, "night": 550} and power.known == 11
     whole = sum(p.qty * p.price for p in power.parts) + power.rest
@@ -370,7 +315,7 @@ def test_tax_known_only_for_a_later_year_counts_the_same_everywhere(two_flats):
     assert amount(book, "2026-11", service="tax") == 5.0
     (cost,) = insights.fixed_costs([], taxes, "2026-12", starts=book.starts)
     assert (cost.yearly, cost.since) == (60.0, "2027")
-    (line,) = [x for x in insights.forecast(book, [], taxes) if x.service == "tax"]
+    (line,) = [x for x in insights.forecast(book, [], taxes).lines if x.service == "tax"]
     assert line.monthly == (5.0,) * 12
     later = [{"property": "ovcha_kupel", "amounts": {2028: 9.0}}]  # през 2025 апартамента още го е нямало
     assert insights.fixed_costs([], later, "2025-12", starts=book.starts) == []
@@ -412,6 +357,15 @@ def test_next_year_takes_the_amounts_entered_in_advance(two_flats):
         insights.next_year(book, [], [], "lyulin") + 11 * 5)
 
 
+def test_next_year_counts_what_is_only_written_by_month(two_flats):
+    """Интернет без въведена цена, само с платеното: и нататък колкото последно, докато не се напише друго."""
+    entered = {("internet", "lyulin", "2026-10"): 6.0, ("internet", "lyulin", "2026-11"): 7.0,
+               ("internet", "lyulin", "2027-01"): 9.0, ("internet", "ovcha_kupel", "2026-08"): 5.0}  # спряно е отдавна
+    plain = insights.next_year(ledger.build(two_flats, today=TODAY), [], [])
+    book = ledger.build(two_flats, [], entered, today=TODAY)
+    assert insights.next_year(book, [], [], overrides=entered) == pytest.approx(plain + 11 * 7 + 9)
+
+
 def test_next_year_counts_a_new_cost_only_from_its_first_month(two_flats):
     new = plan("other", "common", 5.0, since="2027-03")
     plain = insights.next_year(ledger.build(two_flats, today=TODAY), [], [])
@@ -426,6 +380,27 @@ def test_next_year_is_silent_when_heating_covers_only_the_winter(store, load):
         load(f.toplo(f"16{m.replace('-', '')}00", start, end, heating=1.0, due=end))
     book = ledger.build(store.documents(), today=TODAY)
     assert insights.next_year(book, [], []) is None
+
+
+def test_heating_in_a_new_flat_does_not_stop_the_forecast_for_the_others(store, load):
+    """В Люлин парното е за цяла година, а в новия апартамент за два месеца: прогнозата е без него, а не никаква."""
+    young = store.add_property("Младост")
+    for i, m in enumerate(mm.span("2025-12", "2026-11"), 10):
+        start, end = mm.bounds(m)
+        load(f.toplo(f"16000000{i}", start, end, hot=0.2, due=end))
+        if m >= "2026-10":
+            there = f.toplo(f"17000000{i}", start, end, heating=1.0, due=end)
+            load(there.replace("002000000009", "002000000010").replace("ЛЮЛИН", "МЛАДОСТ"),
+                 f.electrohold(f"04000000{i}", start, end, issued=end, due=end, client="300000000010",
+                               address="СОФИЯ, ж.к. МЛАДОСТ 1, бл. 1, ап. 1"))
+    book = ledger.build(store.documents(), today=TODAY)
+    ahead = insights.forecast(book, [], [])
+    assert {(x.property, x.service) for x in ahead.lines} == {("lyulin", "heating"), (young, "electricity")}
+    assert ahead.without == [young]
+    # Люлин: 12 месеца по 0,2 MWh и такса 3,00; Младост: токът за двата месеца, приравнен на 12
+    assert ahead.amount == pytest.approx(12 * (0.2 * 100 + 3) * 1.2 + 12 * 20.4)
+    assert insights.forecast(book, [], [], young) is None  # за самия него още не може да се каже
+    assert insights.forecast(book, [], [], "lyulin").without == []
 
 
 @pytest.mark.parametrize("seed", range(5))

@@ -25,7 +25,8 @@ month_keys = {name: m for m, name in month_names.items()}
 
 # ---------- колко е всичко, на месец и на година ----------
 
-costs = insights.fixed_costs(store.recurring(), store.taxes(), this_month, store.contracts(), ui.get_ledger().starts)
+costs = insights.fixed_costs(store.recurring(), store.taxes(), this_month, store.contracts(), ui.get_ledger().starts,
+                             store.overrides())
 by_property = {p: [c for c in costs if c.property == p] for p in names}
 by_property = {p: cs for p, cs in by_property.items() if cs}
 
@@ -58,11 +59,12 @@ def cost_line(key: str, name: str, since: str, monthly: str, per_year: str, styl
 
 def in_force(c: insights.FixedCost) -> str:
     """Откога е цената."""
-    if c.tariff is None:
+    if c.service == "tax":
         return f"за {c.since}"
-    if c.since > this_month:
-        return "и преди това" if c.yearly else "още не е започнал"
-    return f"{'от' if c.yearly else 'спрян от'} {month_names[c.since]}"
+    since, ahead = mm.label(c.since, full=True), c.since > this_month
+    if not c.yearly:
+        return "още не е започнал" if ahead else f"спрян от {since}"
+    return f"от {since} и преди това" if ahead and c.tariff.get("backfill") else f"от {since}"
 
 
 EDIT = 28 if ui.is_phone() else 36  # ширина на бутона; редовете без бутон пазят същото място
@@ -77,12 +79,12 @@ with card, st.container(gap=None):
         heads = ("месец", "година") if ui.is_phone() else ("На месец", "На година")
         cost_line("head", "€", "", *heads, "b-muted").html("&nbsp;", width=EDIT)
     for p, group in by_property.items():
-        cost_line(f"sum_{p}", names[p], "", num(sum(c.monthly for c in group)), num(sum(c.yearly for c in group)),
+        cost_line(f"sum_{p}", escape(names[p]), "", num(sum(c.monthly for c in group)), num(sum(c.yearly for c in group)),
                   "b-strong").html("&nbsp;", width=EDIT)
         for c in group:
             since = in_force(c)
             if c.upcoming:
-                since += (f"<br>от {month_names[c.upcoming['valid_from']]}: "
+                since += (f"<br>от {mm.label(c.upcoming['valid_from'], full=True)}: "
                           f"{num(monthly_amount(c.upcoming))} на месец")
             if c.contract and c.contract["expires"]:
                 since += f"<br>договор до {ui.day(c.contract['expires'])}"

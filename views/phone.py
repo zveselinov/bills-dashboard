@@ -53,8 +53,8 @@ with st.card("Колко платих", caption="Пиши направо в ме
     if usual:
         row = st.container(horizontal=True, vertical_alignment="center", key="phone_awaited")
         row.markdown(f"**{mm.label(month, full=True).capitalize()}** още не е въведен, по договор е {eur(usual)}.")
-        if row.button(f"Платих {eur(usual)}", icon=":material/check:", key="phone_confirm",
-                      help="Записва сумата по договора. Ако е друга, напиши я в полето"):
+        if row.button(f"Запиши {eur(usual)}", icon=":material/check:", key="phone_confirm",
+                      help="Платеното е колкото по договора. Ако е друго, напиши го в полето"):
             confirmed = {(*PHONE, month): usual}
     forms.paid_by_month("phone", [PHONE], confirmed)
 

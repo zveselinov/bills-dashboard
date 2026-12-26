@@ -221,7 +221,7 @@ def outdated(store: Store, root: Path = INVOICES_DIR) -> list[dict]:
 
 def read_again(store: Store, progress: Progress | None = None, docs: list[dict] | None = None,
                root: Path = INVOICES_DIR) -> list[Result]:
-    """Чете наново познатите фактури. Изборът на апартамент, платените и ръчните суми не се пипат."""
+    """Чете наново познатите фактури. Изборът на апартамент и ръчните суми не се пипат."""
     results = []
     with _alone(store):
         docs = store.documents() if docs is None else docs

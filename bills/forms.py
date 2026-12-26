@@ -1,4 +1,4 @@
-"""Всичко, което се въвежда на ръка: платеното по месеци, цената на постоянен разход, договорът и таблиците за писане."""
+"""Всичко, което се въвежда на ръка: платеното по месеци, цените, апартаментите, договорите и таблиците за писане."""
 from __future__ import annotations
 
 import time
@@ -9,9 +9,9 @@ from html import escape
 import pandas as pd
 import streamlit as st
 
-from . import contracts, payments, theme, ui
+from . import addresses, contracts, payments, theme, ui
 from . import months as mm
-from .config import COMMON, MONTHS_SHORT, SERVICES
+from .config import COMMON, MONTHS_SHORT, PROVIDERS, SERVICES
 from .ledger import monthly_amount, tariff_for
 from .payments import Subscription
 from .ui import eur, num, parse_amount
@@ -157,7 +157,9 @@ def paid_by_month(name: str, pairs: list[Subscription], confirmed: dict[tuple[st
         _offer_split(name, *at_once, changes)
     # Клик в „Запази“ направо от полето: въпросът се е появил заедно с клика и още не е видян
     unseen = at_once and time.monotonic() - asked[1] < UNSEEN
-    save_bar(name, changes, told, wrong, store.set_overrides, _paid_total(pairs, payments.with_changes(overrides, changes)),
+    # Общият сбор е само за телефона: при интернета и таксите годишните суми вдясно стигат
+    total = _paid_total(payments.PHONE, payments.with_changes(overrides, changes)) if pairs == [payments.PHONE] else ""
+    save_bar(name, changes, told, wrong, store.set_overrides, total,
              question="Виж дали сумата е само за един месец" if unseen else "")
 
 
@@ -180,14 +182,13 @@ def _year_total(done: float | None, ahead: float | None) -> str:
     return f"<div class='b-r'>{paid}{'<br>' if paid and more else ''}{more}</div>"
 
 
-def _paid_total(pairs: list[Subscription], overrides: Mapping) -> str:
+def _paid_total(pair: Subscription, overrides: Mapping) -> str:
     """„Общо до момента 240,00 €, още 40,00 € до края на договора“"""
-    every = [p for pair in pairs for p in ui.payments_of(*pair, overrides).values()]
+    every = ui.payments_of(*pair, overrides).values()
     done, ahead = sum(p.amount for p in every if p.paid), sum(p.amount for p in every if not p.paid)
     rest = ""
-    if ahead and all(contracts.runs_until(ui.store().contracts(), *pair) for pair in pairs):
-        whose = "договора" if len(pairs) == 1 else "договорите"
-        rest = f", <span class='b-muted'>още {eur(ahead)} до края на {whose}</span>"
+    if ahead and contracts.runs_until(ui.store().contracts(), *pair):
+        rest = f", <span class='b-muted'>още {eur(ahead)} до края на договора</span>"
     return f"<b>Общо до момента {eur(done)}</b>{rest}"
 
 
@@ -427,6 +428,97 @@ def _tax_form(item: dict | None) -> None:
                 store.delete_tax_item(item["id"])
                 st.toast(f"Изтрит: {item['label']}")
                 st.rerun()
+
+
+# ---------- апартамент ----------
+
+NEW_FLAT = "Нов апартамент"
+MARKUP = "<>[]*`$\\"  # в надписите значат друго: получер текст, връзка, формула
+LONGEST = 40         # знака в името; толкова се побират над графиките
+
+
+def _flat_name(typed: str, key: str | None = None) -> tuple[str, str]:
+    """(името, какво не е наред с него). key: апартаментът, който се преименува."""
+    name = " ".join(typed.split())
+    if not name:
+        return "", "Напиши името, например „Младост“."
+    if odd := [c for c in MARKUP if c in name]:
+        return name, f"Името е без {' '.join(odd)}"
+    if ui.store().named(name) not in (None, key) or name.casefold() in (ui.EVERYONE.casefold(), NEW_FLAT.casefold()):
+        return name, f"Името „{name}“ е заето. Напиши друго."
+    return name, ""
+
+
+def choose_flat(accounts: list[dict]) -> None:
+    """За кой апартамент са фактурите от тези партиди: за познат или за нов, чието име се пише тук."""
+    ui.window("Нов адрес" if accounts[0]["property"] is None else "Към друг апартамент", _flat_form, accounts)
+
+
+def _flat_form(accounts: list[dict]) -> None:
+    store, t = ui.store(), theme.tokens()
+    names, now = store.properties(), accounts[0]["property"]
+    flats = {name: k for k, name in names.items() if k != COMMON}
+    key, bills = f"{accounts[0]['provider']}_{accounts[0]['account']}", 0
+    with st.container(gap=None):
+        for a in accounts:
+            mine = [d for d in ui.documents() if (d["provider"], d["account"]) == (a["provider"], a["account"])]
+            service, provider = PROVIDERS[a["provider"]]
+            ui.line(f"place_{a['provider']}_{a['account']}").html(
+                f"{ui.key(t, service)}{escape(a['address'] or 'без адрес')}<br><small class='b-muted'>{provider}, партида "
+                f"{escape(a['account'])}, {ui.count(len(mine), 'фактура', 'фактури').replace(' ', ui.NBSP)}, "
+                f"{eur(sum(d['total_eur'] for d in mine))}</small>")
+            bills += len(mine)
+    choice = st.segmented_control(
+        "За кой апартамент е?", [NEW_FLAT, *flats] if now is None else [*flats, NEW_FLAT],
+        default=NEW_FLAT if now is None else names[now], required=True, wrap=True, key=f"flat_for_{key}")
+    name, problem = choice, ""
+    if choice == NEW_FLAT:
+        offers = (addresses.suggest(a["address"], names.values()) for a in accounts)
+        name, problem = _flat_name(st.text_input("Име на новия апартамент", value=next(filter(None, offers), "")[:LONGEST],
+                                                 placeholder="например Младост", max_chars=LONGEST, key=f"flat_name_{key}"))
+        st.caption("Интернетът, входната такса и данъците му се въвеждат в своите табове.")
+    if st.button("Запази", type="primary", key=f"flat_save_{key}"):
+        if problem:
+            st.error(problem)
+            return
+        prop = flats.get(choice) or store.add_property(name)
+        for a in accounts:
+            store.assign_account(a["provider"], a["account"], prop)
+        store.resolve_accounts()  # и другите доставчици за същия адрес
+        st.session_state["ask_flat"] = bool(ui.unknown_addresses())  # има ли и друг непознат, следва въпросът за него
+        st.toast(f"{f'Добавен е {name}' if choice == NEW_FLAT else f'Запазено за {name}'}: "
+                 f"{ui.count(bills, 'фактура', 'фактури')}")
+        st.rerun()
+
+
+def edit_flat(key: str | None = None) -> None:
+    """Без key: нов апартамент, още преди първата му фактура."""
+    ui.window("Име на апартамента" if key else NEW_FLAT, _flat_name_form, key)
+
+
+def _flat_name_form(key: str | None) -> None:
+    store = ui.store()
+    was = store.properties()[key] if key else ""
+    typed = st.text_input("Име", value=was, placeholder="например Младост", max_chars=LONGEST,
+                          key=f"flat_rename_{key or 'new'}")
+    if key is None:
+        st.caption("Ако е кварталът от адреса, фактурите се познават сами. Иначе апът пита при първата от тях.")
+    name, problem = _flat_name(typed, key)
+    row = st.container(horizontal=True)
+    pressed = row.button("Запази", type="primary", key=f"flat_rename_save_{key or 'new'}")
+    if key:
+        used = store.is_used(key)
+        if row.button("Изтрий", icon=":material/delete:", type="tertiary", key=f"flat_drop_{key}", disabled=used,
+                      help="Не може, докато за него има фактура, договор, цена или данък" if used else "Маха го от списъка"):
+            store.delete_property(key)
+            st.toast(f"Изтрит: {was}")
+            st.rerun()
+    if pressed and problem:
+        st.error(problem)
+    elif pressed:
+        store.rename_property(key, name) if key else store.add_property(name)
+        st.toast(f"Запазено: {name}")
+        st.rerun()
 
 
 # ---------- оператор ----------

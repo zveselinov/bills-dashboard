@@ -1,7 +1,7 @@
 """Команди за скриптове и cron:
 
   python -m bills scan                        прочита новото в папката с фактурите; апът го прави и сам
-  python -m bills status                      последен месец, липсващи и очаквани фактури, плащания, договори
+  python -m bills status                      последен месец, липсващи и очаквани фактури, договори
   python -m bills import ФАЙЛ_ИЛИ_ПАПКА...    внася PDF/ZIP от друго място (оригиналите остават там)
   python -m bills export smetki.xlsx          всички данни в Excel
   python -m bills rescan                      чете наново всички PDF-и
@@ -13,7 +13,7 @@ import sys
 from datetime import date
 from pathlib import Path
 
-from . import contracts, export, gaps, ingest, insights, ledger, legacy_excel, library
+from . import contracts, export, gaps, ingest, ledger, legacy_excel, library
 from . import months as mm
 from .config import COMMON, INVOICES_DIR, SEED_FILE, SERVICES
 from .store import Store
@@ -101,9 +101,6 @@ def main() -> int:
     for e in gaps.expected(book, docs, today):
         print(f"{'ЗАКЪСНЯВА' if e.late else 'ОЧАКВА СЕ'}: {SERVICES[e.service]} {names[e.property]}, "
               f"{'след' if e.later else 'около'} {e.about:%d.%m.%Y}")
-    for d in insights.upcoming(docs, today):
-        print(f"{'ПРОСРОЧЕНА ОТ' if d['due_date'] < today else 'ДО'} {d['due_date']:%d.%m.%Y}: {SERVICES[d['service']]} "
-              f"{names[d['property']]}, {d['to_pay_eur']:.2f} €")
     for c in contracts.ending(store.contracts(), today):
         where = "" if c["property"] == COMMON else f" {names[c['property']]}"
         print(f"ДОГОВОР: {SERVICES[c['service']]}{where}, {c['operator']}, до {c['expires']:%d.%m.%Y} "

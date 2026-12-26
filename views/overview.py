@@ -1,5 +1,6 @@
-"""Табло: колко струва месецът, какво има да се плати и свърши, как се движи разходът и защо."""
+"""Табло: колко струва месецът, какво иска внимание, как се движи разходът и защо."""
 from datetime import date
+from html import escape
 
 import pandas as pd
 import streamlit as st
@@ -26,7 +27,11 @@ with st.container(horizontal=True, vertical_alignment="center", gap="medium"):
     book = ui.choose_services(book)
 have = set(book.select(prop)["month"])
 if not have:
-    st.info("За този избор няма разходи.")
+    if prop in names and not store.is_used(prop):  # добавен е, но още нищо не е въведено за него
+        st.info(f"За {names[prop]} още няма нищо. Качи първата му фактура във „Фактури“ или въведи интернет, такса и "
+                "данъци в техните табове.")
+    else:
+        st.info("За този избор няма разходи.")
     ui.stop()
 known = [m for m in book.months if m in have or book.missing_in(m, prop)]  # месец само с липсваща фактура също се вижда
 newest = book.last_complete(prop) or known[-1]
@@ -119,27 +124,25 @@ def flats(month: str) -> list[tuple[str, str, str]]:
     return out
 
 
-left, right = st.columns([1.12, 1], gap="large")
+left, right = st.columns([1.12, 1], gap="large", vertical_alignment="bottom")
 with left:
     month = choose_month()
     st.caption(standing(month))
     now = book.select(prop, [month])
-    ui.html(ui.meter(now["amount"].sum()) + f'<p class="b-lead">{lead(month)}</p>')
+    ui.html(ui.meter(now["amount"].sum()) + f'<p class="b-lead">{escape(lead(month))}</p>')
     if prop is None and len(split := flats(month)) > 1:
         ui.html(ui.stats(split))
+with right:
     by_service = now.groupby("service")["amount"].sum().sort_values(ascending=False)
     ui.html(ui.bars([(ui.recurring_label(s, prop, month), amount, theme.service_color(t, s))
                      for s, amount in by_service.items()]))
     if st.button(f"Виж сметките за {word(month)}", icon=":material/receipt_long:", key="month_open"):
         panels.month_details(month, prop)
 
-# ---------- какво има да се плати и какво чака действие ----------
+# ---------- какво чака действие ----------
 
-with right:
-    with st.card("За плащане"):
-        panels.to_pay(docs, today, prop, book.services)
-    # Липсващите са за цялата история, независимо от избрания период
-    panels.attention(ui.missing_invoices(book, book.months, prop), coming, today, prop, book.services)
+# Липсващите са за цялата история, независимо от избрания период
+panels.attention(ui.missing_invoices(book, book.months, prop), coming, today, prop, book.services)
 
 # ---------- по месеци ----------
 
@@ -167,9 +170,10 @@ if prop is None and (joined := insights.since_new_flat(book, whole)):
     new, together = joined
     tiles.append((f"Средно с {ui.listed([names[p] for p in new])}", eur(together.amount, 0),
                   f"от {mm.label(together.months[0])} насам"))
-if period.choice == ui.LAST_12 and (ahead := insights.next_year(book, store.recurring(), store.taxes(), prop,
-                                                               store.overrides())):
-    tiles.append(("За година напред", eur(ahead, 0), "по сегашните цени"))
+if period.choice == ui.LAST_12 and (ahead := insights.forecast(book, store.recurring(), store.taxes(), prop,
+                                                              store.overrides())) and ahead.amount:
+    tiles.append(("За година напред", eur(ahead.amount, 0),
+                  "по сегашните цени" + (f", без {panels.without_heating(ahead, names)}" if ahead.without else "")))
 with card:
     ui.html(ui.stats(tiles))
     row = st.container(horizontal=True, vertical_alignment="center")
@@ -182,12 +186,14 @@ absent = ui.without_invoice(book, months, prop)
 ghosts = [charts.Ghost(g.month, g.service, g.amount, ui.pair_name(g.property, g.service, names, prop), g.awaited)
           for g in absent]
 faded = {g.month for g in absent if g.amount is None and not book.is_complete(g.month, prop)}
-marks: dict[str, str] = {}
-for (p, service), covered in sorted(book.covered.items()):
-    start = min(covered)
-    if prop in (None, p) and start > months[0]:
-        flat = start == book.starts[p]  # целият апартамент започва тогава, не само услугата
-        marks[start] = f"+ {names[p]}" if flat else marks.get(start, f"+ {ui.pair_name(p, service, names, prop)}")
+begun: dict[str, list[str]] = {start: [] for start in sorted(book.starts.values()) if start > months[0]}
+for p, start in book.starts.items():
+    if p != COMMON and prop in (None, p) and start in begun:
+        begun[start].append(names[p])
+for (p, service), covered in sorted(book.covered.items()):  # услуга, започнала по-късно от самия апартамент
+    if prop in (None, p) and (start := min(covered)) > max(months[0], book.starts[p]) and not begun.get(start):
+        begun[start] = [ui.pair_name(p, service, names, prop)]
+marks = {start: f"+ {ui.listed(who)}" for start, who in begun.items() if who}
 
 data = rows.pivot_table(index="month", columns="service", values="amount", aggfunc="sum").reindex(months)
 data = data[[s for s in SERVICES if s in data]].rename(columns=SERVICES)
@@ -222,8 +228,8 @@ if len(by_year) > 1:
         compare.loc["Общо" if len(same) == 12 else f"Общо, {len(same)} мес."] = same.sum()
     compare.index.name = "Месец"
     last = max(by_year)  # нов апартамент през последната година: линията скача от него, а не от цените
-    joins = {start: f"+ {names[p]}" for p, start in book.starts.items()
-             if prop is None and p != COMMON and f"{last}-01" < start <= f"{last}-12"}
+    joins = {start: f"+ {ui.listed([names[p] for p, s in book.starts.items() if s == start and p != COMMON])}"
+             for p, start in book.starts.items() if prop is None and p != COMMON and f"{last}-01" < start <= f"{last}-12"}
     ui.chart_card("Година срещу година", charts.years(t, by_year, marks=joins), compare, "years",
                   caption="Само месеци, за които ги има всички сметки. За една услуга избери я от филтъра горе.",
                   alt="Разход по месеци от януари до декември, по една линия за всяка година")

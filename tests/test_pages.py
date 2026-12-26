@@ -193,7 +193,7 @@ def test_overview_tells_what_is_missing(with_invoices):
     app = open_page(PAGES[0], period="2026")
     assert app.title[0].value == "Ноември 2026"
     assert any("Липсва фактура: Вода, Люлин за февруари 2026" in c.value for c in app.caption)
-    assert "1 фактура е за непознат адрес и не влиза в сметките" in markdown(app)
+    assert "1 фактура е за нов адрес и още не влиза в сметките" in markdown(app)
 
 
 def captions(app: AppTest) -> str:
@@ -201,15 +201,15 @@ def captions(app: AppTest) -> str:
 
 
 def test_months_are_browsed_with_the_arrows(with_invoices):
-    """Горе е последният месец с всички сметки. Стрелките го сменят, а графиката и плащанията остават."""
+    """Горе е последният месец с всички сметки. Стрелките го сменят, а графиката остава."""
     app = open_page(PAGES[0])
     assert app.title[0].value == "Ноември 2026" and "Последният месец с всички сметки." in captions(app)
     assert app.button(key="month_next").disabled and not [b for b in app.button if b.key == "month_newest"]
-    november, due = total_of(app), len([b for b in app.button if str(b.key).startswith("paid_")])
+    november = total_of(app)
     for _ in range(9):
         app.button(key="month_back").click().run()
     assert app.title[0].value == "Февруари 2026" and "Липсва водата в Люлин, около 12,60 €." in captions(app)
-    assert total_of(app) != november and len([b for b in app.button if str(b.key).startswith("paid_")]) == due
+    assert total_of(app) != november
     app.button(key="month_newest").click().run()
     assert app.title[0].value == "Ноември 2026" and total_of(app) == november
     while not app.button(key="month_back").disabled:
@@ -306,25 +306,154 @@ def test_missing_amount_is_written_from_its_row(with_invoices):
     assert not any("Липсва фактура" in c.value for c in app.caption)
 
 
-def test_new_flat_from_unknown_address(with_invoices):
+# ---------- нов апартамент ----------
+
+UNKNOWN = "electrohold_300000000009"  # от with_invoices: ул. НЕПОЗНАТА 9
+YOUNG = "СОФИЯ, ж.к. МЛАДОСТ 1, бл. 100, вх. А, ап. 12"
+SECOND = "СОФИЯ, ж.к. ЛЮЛИН 5, бл. 500, вх. А, ап. 10"
+
+
+def power(account: str, address: str, month: str = "2026-11") -> tuple[str, bytes, str]:
+    start, end = mm.bounds(month)
+    text = f.electrohold(f"05{account}{month[5:]}", start, end, issued=end, due=end, address=address,
+                         client=f"30000000{account}")
+    return f"ток {account}.pdf", text.encode(), "application/pdf"
+
+
+def tap(account: str, address: str, month: str = "2026-11") -> tuple[str, bytes, str]:
+    start, end = mm.bounds(month)
+    text = f.voda(f"02{account}{month[5:]}", start, end, 3, issued=end, due=end, account=f"200000{account}", address=address)
+    return f"вода {account}.pdf", text.encode(), "application/pdf"
+
+
+def owner_of(provider: str, account: str) -> str | None:
+    names = Store().properties()
+    return next(names.get(a["property"]) for a in Store().accounts() if (a["provider"], a["account"]) == (provider, account))
+
+
+def test_invoice_with_a_new_address_asks_for_the_name_of_the_flat(with_invoices):
+    """Токът и водата на третия апартамент се качват заедно: пита се веднъж, а сметките влизат навсякъде."""
+    app, key = open_page("views/invoices.py"), "electrohold_300000000010"
+    water = tap("0010", "1000,МЛАДОСТ,СОФИЯ,ж.к. Младост 1 Бл:100 Ет:3 Ап:12")
+    app.file_uploader[0].set_value([power("0010", YOUNG), water]).run()
+    assert not app.exception and app.button_group(key=f"flat_for_{key}").value == forms.NEW_FLAT  # отваря се сам
+    assert "бл. 100, вх. А, ап. 12" in html(app) and "Бл:100 Ет:3 Ап:12" in html(app)
+    assert app.text_input(key=f"flat_name_{key}").value == "Младост"
+    app.text_input(key=f"flat_name_{key}").set_value("  Младост,   майка ").run()
+    app.button(key=f"flat_save_{key}").click().run()
+    assert not app.exception and list(Store().properties().values()) == ["Люлин", "Овча купел", "Младост, майка", "Общи"]
+    assert owner_of("electrohold", "300000000010") == owner_of("sofiyska_voda", "2000000010") == "Младост, майка"
+    # Следва въпросът и за другия непознат адрес, а затворен без избор, не се връща сам
+    assert app.button_group(key=f"flat_for_{UNKNOWN}").value == forms.NEW_FLAT
     app = open_page("views/invoices.py")
-    account = "electrohold_300000000009"
-    app.selectbox(key=f"assign_{account}").set_value("Овча купел").run()
-    app.button(key=f"save_{account}").click().run()
-    assert not app.exception
-    assert {a["property"] for a in Store().accounts()} == {"lyulin", "ovcha_kupel"}
+    assert not [g for g in app.get("button_group") if str(g.key).startswith("flat_for_")]
+    assert app.button(key=f"assign_{UNKNOWN}")
+    for page in PAGES:
+        assert not open_page(page).exception
+    app = open_page(PAGES[0], apartment="Младост, майка")
+    assert app.title[0].value == "Ноември 2026" and total_of(app).startswith("26,70 €")  # 20,40 ток и 6,30 вода
 
 
-def test_paid_invoice_leaves_the_list_and_can_be_returned(with_invoices):
-    app = open_page(PAGES[0])
+def test_invoice_of_a_known_address_asks_nothing(with_invoices):
+    app = open_page("views/invoices.py")
+    app.file_uploader[0].set_value([(".pdf", NEXT_WATER.encode(), "application/pdf")]).run()
+    app.button(key=f"flat_save_{UNKNOWN}")  # пита се само за адреса, който и преди това чакаше
+    assert {a["property"] for a in Store().accounts()} == {"lyulin", "ovcha_kupel", None}
 
-    def unpaid() -> list[str]:
-        return [b.key for b in app.button if str(b.key).startswith("paid_")]
-    before = unpaid()
-    app.button(key=before[0]).click().run()
-    assert not app.exception and sorted(unpaid()) == sorted(before[1:]) and "Платена: " in html(app)
-    app.button(key="undo_paid").click().run()
-    assert not app.exception and unpaid() == before and "Платена: " not in html(app)
+
+def test_address_goes_to_a_known_flat(with_invoices):
+    app = open_page("views/invoices.py")
+    app.button(key=f"assign_{UNKNOWN}").click().run()
+    app.button_group(key=f"flat_for_{UNKNOWN}").set_value("Овча купел").run()
+    assert not [x for x in app.text_input if str(x.key).startswith("flat_name_")]  # познатият вече си има име
+    app.button(key=f"flat_save_{UNKNOWN}").click().run()
+    assert not app.exception and {a["property"] for a in Store().accounts()} == {"lyulin", "ovcha_kupel"}
+    assert "нов адрес" not in markdown(open_page(PAGES[0]))
+
+
+@pytest.mark.parametrize("typed, told", [
+    ("", "Напиши името"), ("   ", "Напиши името"), ("люлин", "е заето"), ("ОБЩИ", "е заето"), ("Всички", "е заето"),
+    ("нов апартамент", "е заето"), ("<b>Младост</b>", "Името е без < >"), ("Младост [1]", "Името е без [ ]")])
+def test_name_of_the_new_flat_is_checked(with_invoices, typed, told):
+    app = open_page("views/invoices.py")
+    app.button(key=f"assign_{UNKNOWN}").click().run()
+    assert app.text_input(key=f"flat_name_{UNKNOWN}").value == ""  # от улицата не личи как да се казва
+    app.text_input(key=f"flat_name_{UNKNOWN}").set_value(typed).run()
+    app.button(key=f"flat_save_{UNKNOWN}").click().run()
+    assert told in app.error[0].value and owner_of(*UNKNOWN.split("_")) is None and len(Store().properties()) == 3
+
+
+def test_second_flat_in_the_same_district_is_another_flat(with_invoices):
+    """Преди минаваше за първия, защото и двата са в Люлин, и сметките им се смесваха."""
+    app, key = open_page("views/invoices.py"), "electrohold_300000000020"
+    app.file_uploader[0].set_value([power("0020", SECOND)]).run()
+    assert owner_of("electrohold", "300000000020") is None
+    assert app.text_input(key=f"flat_name_{key}").value == "Люлин, бл. 500"
+    app.button(key=f"flat_save_{key}").click().run()
+    assert not app.exception and owner_of("electrohold", "300000000020") == "Люлин, бл. 500"
+    app, water = open_page("views/invoices.py"), tap("0020", "1000,ЛЮЛИН,СОФИЯ,ж.к. Люлин 5 Бл:500 Ап:10")
+    app.file_uploader[0].set_value([power("0020", SECOND, "2026-12"), water]).run()
+    assert owner_of("sofiyska_voda", "2000000020") == "Люлин, бл. 500"  # познат е по блока и апартамента
+    assert owner_of("sofiyska_voda", "2000000001") == "Люлин"
+
+
+def test_new_address_from_the_folder_is_named_from_the_dashboard(with_invoices):
+    """Файлът е копиран на сървъра, а не е качен: за адреса се пита от „Иска внимание“."""
+    ingest.ingest_many(Store(), [power("0010", YOUNG)[:2]])
+    app, key = open_page(PAGES[0]), "electrohold_300000000010"
+    assert "2 фактури са за нов адрес и още не влизат в сметките" in markdown(app)
+    app.button(key="choose_flat").click().run()
+    assert app.text_input(key=f"flat_name_{key}").value == "Младост"  # последно дошлата е първа
+    app.button(key=f"flat_save_{key}").click().run()
+    assert not app.exception and owner_of("electrohold", "300000000010") == "Младост"
+    assert "1 фактура е за нов адрес и още не влиза в сметките" in markdown(app)
+    app.button(key=f"flat_save_{UNKNOWN}")  # и тук следва въпросът за другия адрес
+    app.button_group(key=f"flat_for_{UNKNOWN}").set_value("Люлин").run()
+    app.button(key=f"flat_save_{UNKNOWN}").click().run()
+    assert not app.exception and "нов адрес" not in markdown(app) and not app.session_state["ask_flat"]
+
+
+def test_flat_is_added_renamed_and_deleted(with_invoices):
+    app = open_page("views/apartments.py")
+    app.button(key="flat_add").click().run()
+    app.text_input(key="flat_rename_new").set_value("Младост").run()
+    app.button(key="flat_rename_save_new").click().run()
+    (key,) = set(Store().properties()) - {"lyulin", "ovcha_kupel", "common"}
+    assert not app.exception and "още няма фактури" in html(app)
+    for page in PAGES:
+        assert not open_page(page).exception
+    app = open_page("views/apartments.py")
+    app.button(key=f"flat_edit_{key}").click().run()
+    app.text_input(key=f"flat_rename_{key}").set_value("Овча  КУПЕЛ").run()
+    app.button(key=f"flat_rename_save_{key}").click().run()
+    assert "е заето" in app.error[0].value
+    app.text_input(key=f"flat_rename_{key}").set_value("Младост 1").run()
+    app.button(key=f"flat_rename_save_{key}").click().run()
+    assert not app.exception and Store().properties()[key] == "Младост 1"
+    app.button(key=f"flat_edit_{key}").click().run()
+    assert not app.button(key=f"flat_drop_{key}").disabled
+    app.button(key=f"flat_drop_{key}").click().run()
+    assert not app.exception and key not in Store().properties()
+    app.button(key="flat_edit_lyulin").click().run()  # за него има фактури
+    assert app.button(key="flat_drop_lyulin").disabled
+
+
+def test_wrong_flat_is_corrected(with_invoices):
+    app = open_page("views/apartments.py")
+    app.button(key="move_sofiyska_voda_2000000001").click().run()
+    assert app.button_group(key="flat_for_sofiyska_voda_2000000001").value == "Люлин"
+    app.button_group(key="flat_for_sofiyska_voda_2000000001").set_value("Овча купел").run()
+    app.button(key="flat_save_sofiyska_voda_2000000001").click().run()
+    assert not app.exception and owner_of("sofiyska_voda", "2000000001") == "Овча купел"
+    assert owner_of("electrohold", "300000000001") == "Люлин"  # само тази партида
+
+
+def test_nothing_asks_for_a_payment_any_more(with_invoices):
+    """„Тези бутони „Платих“ не трябват и няма нужда от полето „За плащане“.“"""
+    for page in PAGES:
+        app = open_page(page)
+        assert "За плащане" not in cards(app) and not [b for b in app.button if "Платих" in b.label], page
+        assert not re.search("Платена|просрочена", " ".join([html(app), markdown(app), captions(app)]), re.I), page
 
 
 @pytest.mark.parametrize("day, told", [
@@ -809,14 +938,6 @@ def test_phone_total_is_for_all_the_years(with_invoices):
     assert "За 2025<b>7,50 €</b>" in html(app)
 
 
-def test_phone_month_is_written_from_the_dashboard(with_invoices):
-    app = open_page(PAGES[0])
-    assert app.text_input(key=f"phone_amount_{THIS_MONTH}").value == "10,00"
-    app.button(key=f"phone_save_{THIS_MONTH}").click().run()  # по договор: един клик
-    assert not app.exception and Store().overrides() == {(*PHONE, THIS_MONTH): 10.0}
-    assert not [b for b in app.button if str(b.key).startswith("phone_save_")]
-
-
 def test_contract_that_ends_soon_is_on_the_dashboard(with_invoices):
     today = date.today()
     Store().save_contract(*PHONE, "Yettel", today - timedelta(days=700), today + timedelta(days=20))
@@ -848,6 +969,49 @@ def test_internet_has_the_same_months_for_every_flat(with_invoices):
     app.text_input(key=field(OVCHA, THIS_MONTH)).set_value("7").run()
     app.button(key="internet_save").click().run()
     assert not app.exception and Store().overrides() == {(*LYULIN, mm.of(end)): 6.2, (*OVCHA, THIS_MONTH): 7.0}
+
+
+def without_price(where: tuple[str, str]) -> Store:
+    open_page(PAGES[0])  # началните данни се зареждат с първата страница
+    store = Store()
+    store.delete_tariff(next(r["id"] for r in store.recurring() if (r["service"], r["property"]) == where))
+    return store
+
+
+@pytest.fixture
+def priced_from_the_next_contract(with_invoices):
+    """В Овча купел цената е въведена чак от следващия договор, а дотогава е писано само платеното."""
+    store, end = without_price(OVCHA), mm.bounds(THIS_MONTH)[1]
+    store.save_contract(*OVCHA, "Мрежа", mm.bounds(mm.add(THIS_MONTH, -2))[0], end)
+    store.save_contract(*OVCHA, "Мрежа", end + timedelta(days=1), mm.bounds(mm.add(THIS_MONTH, 4))[1])
+    store.set_tariff(*OVCHA, 5.0, "month", mm.add(THIS_MONTH, 1), 50)
+    store.set_overrides({(*OVCHA, m): 5.0 for m in mm.span(mm.add(THIS_MONTH, -2), THIS_MONTH)})
+
+
+def test_every_flat_with_internet_is_in_the_total(priced_from_the_next_contract):
+    """„Излиза само Люлин, а трябва да излиза и Овча купел“: там се плаща, макар и цената да започва от другия месец."""
+    app = open_page("views/internet.py")
+    assert total_of(app) == "120,00 € на година" and "10,00 € на месец за 2 апартамента" in html(app)
+    (bars,) = [h.proto.body for h in app.get("html") if '<div class="b-bars">' in h.proto.body]  # в стиловете също го има
+    assert "Люлин" in bars and "Овча купел" in bars
+    card = cards(app)["Овча купел"]
+    assert "Цена<b>5,00 €</b><small>на месец</small>" in card and "Скорост<b>50 Mbps</b>" in card and "Мрежа" in card
+    costs = cards(open_page("views/fixed.py"))["На месец и на година"]
+    assert "Интернет 50 Mbps" in costs and "още не е започнал" not in costs
+
+
+def test_contract_without_a_price_is_told(with_invoices):
+    store, app = without_price(OVCHA), open_page("views/internet.py")
+    assert total_of(app) == "60,00 € на година" and "няма въведена цена" not in html(app)
+    store.save_contract(*OVCHA, "Мрежа", None, date.today() + timedelta(days=100))
+    app = open_page("views/internet.py")
+    assert "за 1 апартамент, по сегашните цени. За Овча купел още няма въведена цена." in html(app)
+
+
+@pytest.mark.parametrize("page, there", [("views/internet.py", False), ("views/fixed.py", False), ("views/phone.py", True)])
+def test_paid_so_far_is_summed_only_for_the_phone(with_invoices, page, there):
+    """За телефона е поискано. За интернета: „няма нужда от това „Общо до момента“, излишно е“."""
+    assert ("Общо до момента" in html(open_page(page))) == there
 
 
 def test_payment_at_once_is_split_by_month(with_invoices):

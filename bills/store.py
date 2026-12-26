@@ -3,16 +3,17 @@ from __future__ import annotations
 
 import json
 import os
-import re
 import shutil
 import sqlite3
 import tempfile
+from collections import defaultdict
 from collections.abc import Iterable
 from contextlib import contextmanager
 from datetime import date, datetime
 from itertools import count
 from pathlib import Path
 
+from . import addresses
 from .config import BGN_PER_EUR, COMMON, DB_PATH, DEFAULT_PROPERTIES
 from .contracts import OPERATORS, first_bill, same_operator
 from .pdf import Bill
@@ -51,7 +52,7 @@ CREATE TABLE IF NOT EXISTS documents (
     unit TEXT,
     details TEXT NOT NULL DEFAULT '{}',
     warnings TEXT NOT NULL DEFAULT '[]',
-    paid INTEGER NOT NULL DEFAULT 0,  -- 20260315: отбелязана е на 15.03.2026; 1: отбелязана, без да се знае кога
+    paid INTEGER NOT NULL DEFAULT 0,  -- до v9; вече не се ползва
     filename TEXT NOT NULL,
     stored_path TEXT NOT NULL,
     sha256 TEXT NOT NULL,
@@ -122,16 +123,10 @@ CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 """
 
 DATE_FIELDS = ("issue_date", "due_date", "period_start", "period_end")
-# Думи, които има във всеки адрес и не говорят за кой апартамент става дума
-NOISE = {"СОФИЯ", "ГРАД", "УЛИЦА", "БУЛЕВАРД", "АПАРТАМЕНТ", "ВХОД", "ЕТАЖ", "БЛОК", "ЖК"}
 
 
 def to_eur(amount: float, currency: str) -> float:
     return amount / BGN_PER_EUR if currency == "BGN" else amount
-
-
-def words(address: str) -> set[str]:
-    return {w for w in re.findall(r"[А-ЯA-Z]{4,}", address.upper()) if w not in NOISE}
 
 
 def _decoded(row: dict) -> dict:
@@ -139,7 +134,6 @@ def _decoded(row: dict) -> dict:
     for f in DATE_FIELDS:
         row[f] = date.fromisoformat(row[f]) if row[f] else None
     row["total_eur"] = to_eur(row["total"], row["currency"])
-    row["paid_on"] = datetime.strptime(str(row["paid"]), "%Y%m%d").date() if row["paid"] > 1 else None
     return row
 
 
@@ -200,15 +194,35 @@ class Store:
         return {r["key"]: r["name"] for r in self._all(
             "SELECT key, name FROM properties ORDER BY key = ?, sort", (COMMON,))}
 
+    def named(self, name: str) -> str | None:
+        """Ключът на апартамента с това име: „младост“ е „Младост“."""
+        return next((key for key, known in self.properties().items() if known.casefold() == name.strip().casefold()), None)
+
     def add_property(self, name: str) -> str:
-        name = name.strip()
-        for key, existing in self.properties().items():
-            if existing.lower() == name.lower():
-                return key
+        """Новият апартамент; ако вече има с това име, е той."""
+        if known := self.named(name):
+            return known
         with self._db() as db:
             n = db.execute("SELECT MAX(sort) + 1 FROM properties").fetchone()[0]
-            db.execute("INSERT INTO properties VALUES (?, ?, ?)", (f"p{n}", name, n))
+            db.execute("INSERT INTO properties VALUES (?, ?, ?)", (f"p{n}", name.strip(), n))
         return f"p{n}"
+
+    def rename_property(self, key: str, name: str) -> None:
+        with self._db() as db:
+            db.execute("UPDATE properties SET name = ? WHERE key = ?", (name.strip(), key))
+
+    def delete_property(self, key: str) -> bool:
+        """Само ако за него няма нищо: нито партида, нито договор, цена, данък или друг разход."""
+        try:
+            with self._db() as db:
+                return db.execute("DELETE FROM properties WHERE key = ? AND key != ?", (key, COMMON)).rowcount > 0
+        except sqlite3.IntegrityError:  # всички те сочат към апартамента си
+            return False
+
+    def is_used(self, key: str) -> bool:
+        """Има ли нещо за апартамента, т.е. може ли да се изтрие."""
+        return any(self._all(f"SELECT 1 FROM {table} WHERE property = ? LIMIT 1", (key,)) for table in
+                   ("accounts", "recurring", "overrides", "contracts", "tax_items", "expenses"))
 
     # ---------- партиди ----------
 
@@ -221,21 +235,11 @@ class Store:
                        (prop, provider, account))
 
     def _guess_property(self, address: str) -> str | None:
-        """По име на квартала; иначе по съвпадащи думи с адрес, който вече е познат."""
-        upper = address.upper()
-        props = self.properties()
-        for key, name in props.items():
-            if key != COMMON and name.upper() in upper:
-                return key
-        mine, best = words(address), {}
+        known: dict[str, list[str]] = defaultdict(list)
         for row in self.accounts():
             if row["property"]:
-                n = len(mine & words(row["address"]))
-                best[row["property"]] = max(best.get(row["property"], 0), n)
-        ranked = sorted(best.items(), key=lambda kv: -kv[1])
-        if ranked and ranked[0][1] >= 2 and (len(ranked) == 1 or ranked[0][1] > ranked[1][1]):
-            return ranked[0][0]
-        return None
+                known[row["property"]].append(row["address"])
+        return addresses.guess(address, known, {k: name for k, name in self.properties().items() if k != COMMON})
 
     def resolve_accounts(self) -> None:
         """Втори опит за непознатите: друга фактура може вече да е дала адреса."""
@@ -291,10 +295,6 @@ class Store:
             db.execute("DELETE FROM documents WHERE id = ?", (doc_id,))
             db.execute("DELETE FROM accounts WHERE NOT EXISTS (SELECT 1 FROM documents d "
                        "WHERE d.provider = accounts.provider AND d.account = accounts.account)")
-
-    def set_paid(self, doc_id: int, paid: bool) -> None:
-        with self._db() as db:
-            db.execute("UPDATE documents SET paid = ? WHERE id = ?", (int(f"{date.today():%Y%m%d}") if paid else 0, doc_id))
 
     # ---------- файлове в папката с фактурите ----------
 

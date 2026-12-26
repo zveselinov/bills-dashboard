@@ -7,9 +7,9 @@ from html import escape
 import pandas as pd
 import streamlit as st
 
-from bills import coverage, export, gaps, ingest, library, panels, theme, ui, water
+from bills import coverage, export, forms, gaps, ingest, insights, library, panels, theme, ui, water
 from bills import months as mm
-from bills.config import COMMON, DOC_TYPES, INVOICES_DIR, PROVIDERS, SERVICES, TRASH
+from bills.config import DOC_TYPES, INVOICES_DIR, PROVIDERS, SERVICES, TRASH
 from bills.pdf import ANNUAL
 from bills.ui import day, eur, num
 
@@ -20,12 +20,14 @@ store = ui.store()
 
 round_ = st.session_state.setdefault("upload_round", 0)  # нов ключ = празно поле след всяко качване
 uploads = st.file_uploader(
-    "Пусни тук PDF фактури или ZIP с тях. Доставчикът, апартаментът и месецът се разпознават сами.",
+    "Пусни тук PDF фактури или ZIP с тях. Доставчикът, апартаментът и месецът се разпознават сами, а при нов адрес апът "
+    "пита за кой апартамент е.",
     type=["pdf", "zip"], accept_multiple_files=True, key=f"upload_{round_}")
 if uploads:
     st.session_state["last_import"] = ui.import_with_progress(
         lambda p: ingest.ingest_many(store, [(u.name, u.getvalue()) for u in uploads], p, ui.upload_folder()), len(uploads))
     st.session_state["upload_round"] += 1
+    st.session_state["ask_flat"] = True
     st.rerun()
 st.caption(f"Или ги копирай на сървъра в `{INVOICES_DIR}`. При отваряне апът ги прочита и ги подрежда по услуга и година.")
 
@@ -62,7 +64,7 @@ if results := st.session_state.get("last_import"):
         for r in new:
             d = by_number.get((r.bill.provider, r.bill.number))
             if d:
-                lines.append([escape(r.filename), PROVIDERS[d["provider"]][1], names.get(d["property"], "неизбран"),
+                lines.append([escape(r.filename), PROVIDERS[d["provider"]][1], escape(names.get(d["property"], "неизбран")),
                               month_text(d), eur(d["total_eur"])])
         if lines:
             shown = lines[:12]
@@ -81,18 +83,17 @@ if results := st.session_state.get("last_import"):
 
 # ---------- непознати адреси ----------
 
-for account in [a for a in store.accounts() if a["property"] is None]:
+unknown = ui.unknown_addresses()
+for home in unknown:
     with st.container(border=True):
-        st.markdown(f"**За кой апартамент е този адрес?** {PROVIDERS[account['provider']][1]}, "
-                    f"партида {account['account']}: {account['address']}")
-        row = st.container(horizontal=True, vertical_alignment="bottom")
-        choice = row.selectbox("Апартамент", [n for k, n in names.items() if k != COMMON], index=None,
-                               placeholder="Избери или напиши ново име", accept_new_options=True,
-                               key=f"assign_{account['provider']}_{account['account']}", label_visibility="collapsed")
-        if row.button("Запази", key=f"save_{account['provider']}_{account['account']}", type="primary", disabled=not choice):
-            store.assign_account(account["provider"], account["account"], store.add_property(choice))
-            st.toast(f"Запазено: фактурите от тази партида отиват в {choice}")
-            st.rerun()
+        row = st.container(horizontal=True, vertical_alignment="center")
+        row.markdown(f"**За кой апартамент е този адрес?** {home[0]['address']}  \nДокато не избереш, фактурите за него не "
+                     "влизат в сметките.", width="stretch")
+        if row.button("Избери апартамент", icon=":material/apartment:", type="primary",
+                      key=f"assign_{home[0]['provider']}_{home[0]['account']}"):
+            forms.choose_flat(home)
+if st.session_state.pop("ask_flat", False) and unknown:  # веднага след качването, без да се търси бутонът
+    forms.choose_flat(unknown[0])
 
 if not docs:
     st.info("Още няма фактури.")
@@ -130,7 +131,6 @@ table = pd.DataFrame([{
     "Вид": DOC_TYPES[d["doc_type"]], "Номер": d["number"], "Издадена": d["issue_date"], "Срок": d["due_date"],
     "Количество": f"{num(d['consumption'], 3 if d['unit'] == 'MWh' else 2 if d['unit'] == 'm³' else 0)} {d['unit']}",
     "Сума": round(d["total_eur"], 2), "По фактура": "" if d["currency"] == "EUR" else f"{num(d['total'])} лв.",
-    "Платена": "да" if d["paid"] else "",
 } for d in listed])
 picked = st.dataframe(
     table, hide_index=True, on_select="rerun", selection_mode="single-row", key="invoice_table", placeholder="",
@@ -167,11 +167,13 @@ def details(d: dict) -> None:
         st.subheader(f"{DOC_TYPES[d['doc_type']]} № {d['number']}", anchor=False)
         currency = "€" if d["currency"] == "EUR" else "лв."
         rows = [
-            ["Доставчик", provider], ["Апартамент", names.get(d["property"], "неизбран")],
+            ["Доставчик", provider], ["Апартамент", escape(names.get(d["property"], "неизбран"))],
             ["Адрес на обекта", f'<span style="white-space:normal">{escape(d["address"])}</span>'],
             ["Партида", d["account"]], ["Отчетен период", f"{day(d['period_start'])} – {day(d['period_end'])}"],
             ["Влиза в", month_text(d)],
             ["Издадена", day(d["issue_date"])], ["Срок за плащане", day(d["due_date"]) if d["due_date"] else "няма"],
+            *([["Отстъпка", f"{eur(offer.amount)}, ако е платена до {day(offer.until)}"]]
+              if (offer := insights.discount(d)) else []),
             ["Без ДДС", f"{num(d['net'])} {currency}"], ["ДДС", f"{num(d['vat'])} {currency}"],
             ["Общо", f"<b>{num(d['total'])} {currency}</b>" + (f" ({eur(d['total_eur'])})" if currency != "€" else "")],
             ["Файл", f'<span style="white-space:normal">{escape(d["stored_path"])}</span>' if path
@@ -195,9 +197,9 @@ def details(d: dict) -> None:
         if path:
             actions.download_button("Изтегли PDF", lambda: library.read(d), file_name=f"{provider} {d['number']}.pdf",
                                     mime="application/pdf", icon=":material/download:", on_click="ignore")
-        if actions.button("Не е платена" if d["paid"] else "Отбележи като платена", icon=":material/check:"):
-            store.set_paid(d["id"], not d["paid"])
-            st.rerun()
+        if actions.button("Друг апартамент", icon=":material/swap_horiz:", help="Ако адресът е познат грешно"):
+            forms.choose_flat([a for a in store.accounts()
+                               if (a["provider"], a["account"]) == (d["provider"], d["account"])])
         with actions.popover("Изтрий", icon=":material/delete:"):
             st.write(f"Фактурата излиза от сметката. PDF-ът отива в `{INVOICES_DIR / TRASH}`.")
             if st.button("Изтрий фактурата", type="primary"):

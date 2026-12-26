@@ -91,6 +91,23 @@ class Chart:
         self.note(color=t.muted, size=13, x=at - 0.5, y=1, yref="paper", text=text, yanchor="top",
                   xanchor="left" if left else "right", xshift=6 if left else -6, **annotation)
 
+    def beginnings(self, t: Tokens, marks: list[tuple[int, str]], count: int) -> int:
+        """beginning() за всеки (месец, текст). Близките надписи са един под друг; връща на колко реда са."""
+        width = 40 if is_phone() else 125  # толкова знака се побират над колоните
+        lines = [(at - 0.5) / count * width for at, _ in marks]
+        rows: list[list[tuple[float, float]]] = []
+        for (at, text), x in zip(marks, lines):
+            left = at - 0.5 < count / 2
+            start, end = (x, x + len(text)) if left else (x - len(text), x)
+            level = next((i for i, row in enumerate(rows) if all(end <= a or start >= b for a, b in row)), len(rows))
+            if level == len(rows):
+                rows.append([])
+            rows[level].append((start, end))
+            # Линията на друг месец не минава през текста
+            behind = dict(bgcolor=t.surface, borderpad=0) if any(start < other < end for other in lines) else {}
+            self.beginning(t, at, text, left=left, yshift=-17 * level, **behind)
+        return len(rows)
+
     def figure(self) -> go.Figure:
         more = {name: made for name, made in (("annotations", self.notes), ("shapes", self.shapes)) if made}
         return go.Figure(data=self.traces, layout=self.layout | more)
@@ -214,10 +231,7 @@ def monthly_stack(t: Tokens, df: pd.DataFrame, months: list[str], *, height: int
         last = at
         chart.pointer(t, x=mm.label(middle, full=True), y=tops[middle], ay=-34 - 20 * level, text="<br>".join(texts),
                       yshift=22 if middle in labelled else 0)
-    for m, text in marks.items():
-        if m in months[1:]:
-            at = months.index(m)
-            chart.beginning(t, at, text, left=at - 0.5 < len(months) / 2)
+    levels = chart.beginnings(t, [(months.index(m), marks[m]) for m in sorted(marks) if m in months[1:]], len(months))
     if average:  # пунктирана линия; името и числото са вдясно от графиката, за да не лягат върху колона
         chart.horizontal(average, dict(color=t.muted, width=1.5, dash="6px,4px"))
         chart.note(x=1, xref="paper", y=average, text=f"средно<br>{num(average, 0)}{NBSP}€", xanchor="left",
@@ -225,7 +239,7 @@ def monthly_stack(t: Tokens, df: pd.DataFrame, months: list[str], *, height: int
         chart.layout["margin"]["r"] = 70
     if chosen in months:
         chart.band(months.index(chosen), t.grid)
-    top = y_max if y_max is not None else float(tops.max() or 1) * 1.16
+    top = y_max if y_max is not None else float(tops.max() or 1) * (1.16 + 0.05 * max(levels - 1, 0))
     low = y_min if y_min is not None else min(0.0, float(pivot.clip(upper=0).sum(axis=1).min()) * 1.3)
     chart.layout["yaxis"]["range"] = [low, top]
     return chart.figure()
@@ -374,10 +388,8 @@ def years(t: Tokens, by_year: dict[str, dict[str, float]], *, marks: dict[str, s
         last = max((i for i, v in enumerate(ys) if v is not None), default=None)
         if age == 0 and last is not None:
             chart.note(x=names[last], y=ys[last], text=f"<b>{num(ys[last], 0)}{NBSP}€</b>", yshift=16, color=t.ink, size=14)
-    for m, text in (marks or {}).items():
-        at = int(m[5:]) - 1
-        chart.beginning(t, at, text, left=at - 0.5 < 6)
+    levels = chart.beginnings(t, [(int(m[5:]) - 1, text) for m, text in sorted((marks or {}).items())], 12)
     values = [v for months in by_year.values() for v in months.values()]
-    chart.layout["yaxis"]["range"] = [min(0.0, *values), max(values) * 1.15]
+    chart.layout["yaxis"]["range"] = [min(0.0, *values), max(values) * (1.15 + 0.07 * max(levels - 1, 0))]
     chart.layout["legend"]["traceorder"] = "normal"
     return chart.figure()

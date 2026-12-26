@@ -13,7 +13,7 @@ from pathlib import Path
 import pandas as pd
 import streamlit as st
 
-from . import contracts, gaps, ingest, insights, ledger, legacy_excel, library, payments
+from . import addresses, contracts, gaps, ingest, insights, ledger, legacy_excel, library, payments
 from . import months as mm
 from .config import (
     BACKUP,
@@ -106,14 +106,6 @@ def day(d: date) -> str:
 def period(start: date, end: date) -> str:
     """„10.03 – 09.04.2026“, а през Нова година „20.12.2025 – 19.01.2026“"""
     return f"{f'{start:%d.%m}' if start.year == end.year else day(start)} – {day(end)}"
-
-
-def due(d: date, today: date) -> str:
-    """„днес“, „утре, 06.10“, „09.10, след 4 дни“, „24.10“"""
-    days = (d - today).days
-    if days in (0, 1):
-        return "днес" if days == 0 else f"утре, {d:%d.%m}"
-    return f"{d:%d.%m}, след {days} дни" if 1 < days <= 7 else f"{d:%d.%m}"
 
 
 def long_day(d: date) -> str:
@@ -216,6 +208,14 @@ def without_invoice(book: ledger.Ledger, months: list[str], prop: str | None = N
 def missing_invoices(book: ledger.Ledger, months: list[str], prop: str | None = None) -> list[gaps.Gap]:
     """Само липсващите: тези, които вече трябваше да са дошли."""
     return [g for g in without_invoice(book, months, prop) if not g.awaited]
+
+
+def unknown_addresses() -> list[list[dict]]:
+    """Партидите без апартамент, събрани по жилище: за тока и водата на новия се пита веднъж. Последно качените са първи."""
+    waiting = {(a["provider"], a["account"]): a for a in store().accounts() if a["property"] is None}
+    last = {key: max((d["id"] for d in documents() if (d["provider"], d["account"]) == key), default=0) for key in waiting}
+    homes = addresses.together((key, waiting[key]["address"]) for key in sorted(waiting, key=last.get, reverse=True))
+    return [[waiting[key] for key in sorted(home)] for home in homes]
 
 
 def import_with_progress(action, waiting: int, doing: str = "Чета", place=st) -> list[ingest.Result]:
@@ -447,7 +447,7 @@ def _plot(fig, name: str, alt: str, on_month: Callable[[str], None] | None, mont
 
 # ---------- филтри и общи съобщения ----------
 
-LAST_12, ALL_TIME = "12 месеца", "Всичко"
+LAST_12, ALL_TIME, EVERYONE = "12 месеца", "Всичко", "Всички"
 
 
 def _choice(label: str, key: str, options: list[str]) -> str:
@@ -472,7 +472,7 @@ def _choice(label: str, key: str, options: list[str]) -> str:
 def choose_apartment() -> str | None:
     """Ключът на избрания апартамент; None са всички."""
     names = {name: k for k, name in store().properties().items()}
-    return names.get(_choice("Апартамент", "apartment", ["Всички", *names]))
+    return names.get(_choice("Апартамент", "apartment", [EVERYONE, *names]))
 
 
 def choose_services(book: ledger.Ledger) -> ledger.Ledger:
