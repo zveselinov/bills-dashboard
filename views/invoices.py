@@ -36,14 +36,8 @@ names = store.properties()
 by_number = {(d["provider"], d["number"]): d for d in docs}
 
 
-def months_of(d: dict) -> list[str]:
-    if d["doc_type"] == ANNUAL:
-        return mm.span(mm.of(d["period_start"]), mm.of(d["period_end"]))
-    return list(mm.spread(d["period_start"], d["period_end"]))
-
-
 def month_text(d: dict) -> str:
-    ms = months_of(d)
+    ms = list(d["months"])
     return mm.label(ms[0]) if len(ms) == 1 else f"{mm.label(ms[0])} – {mm.label(ms[-1])}"
 
 
@@ -123,7 +117,7 @@ if book.covered:
 # ---------- списък ----------
 
 prop, period = ui.filters(book)
-listed = [d for d in docs if prop in (None, d["property"]) and set(months_of(d)) & set(period.months)]
+listed = [d for d in docs if prop in (None, d["property"]) and d["months"].keys() & set(period.months)]
 st.caption(f"{ui.count(len(listed), 'документ', 'документа')}. Избери ред за детайли и оригиналния PDF.")
 table = pd.DataFrame([{
     "Месец": month_text(d), "Услуга": SERVICES[PROVIDERS[d["provider"]][0]],

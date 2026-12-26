@@ -7,7 +7,7 @@ import streamlit as st
 
 from bills import charts, gaps, insights, panels, theme, ui
 from bills import months as mm
-from bills.config import COMMON, SERVICES
+from bills.config import COMMON
 from bills.ui import eur, num, signed
 
 t = theme.tokens()
@@ -25,7 +25,7 @@ if not book.covered:
 with st.container(horizontal=True, vertical_alignment="center", gap="medium"):
     prop = ui.choose_apartment()
     book = ui.choose_services(book)
-have = set(book.select(prop)["month"])
+have = book.known(prop)
 if not have:
     if prop in names and not store.is_used(prop):  # добавен е, но още нищо не е въведено за него
         st.info(f"За {names[prop]} още няма нищо. Качи първата му фактура във „Фактури“ или въведи интернет, такса и "
@@ -118,8 +118,7 @@ def flats(month: str) -> list[tuple[str, str, str]]:
         note = "" if step is None else (f"колкото през {word(step.previous)}" if abs(step.diff) < 0.5 else
                                         f"{signed(step.diff)} от {word(step.previous)}")
         if p == COMMON:
-            note = ", ".join(ui.service_name(s).lower() for s in SERVICES
-                             if s in set(book.select(p, [month])["service"]))
+            note = ", ".join(ui.service_name(s).lower() for s in book.by_service(month, p))
         out.append((names[p], eur(amount), note))
     return out
 
@@ -128,14 +127,12 @@ left, right = st.columns([1.12, 1], gap="large", vertical_alignment="bottom")
 with left:
     month = choose_month()
     st.caption(standing(month))
-    now = book.select(prop, [month])
-    ui.html(ui.meter(now["amount"].sum()) + f'<p class="b-lead">{escape(lead(month))}</p>')
+    ui.html(ui.meter(book.total(month, prop)) + f'<p class="b-lead">{escape(lead(month))}</p>')
     if prop is None and len(split := flats(month)) > 1:
         ui.html(ui.stats(split))
 with right:
-    by_service = now.groupby("service")["amount"].sum().sort_values(ascending=False)
     ui.html(ui.bars([(ui.recurring_label(s, prop, month), amount, theme.service_color(t, s))
-                     for s, amount in by_service.items()]))
+                     for s, amount in sorted(book.by_service(month, prop).items(), key=lambda x: -x[1])]))
     if st.button(f"Виж сметките за {word(month)}", icon=":material/receipt_long:", key="month_open"):
         panels.month_details(month, prop)
 
@@ -146,42 +143,16 @@ panels.attention(ui.missing_invoices(book, book.months, prop), coming, today, pr
 
 # ---------- по месеци ----------
 
-card = st.card("Разход по месеци", caption="Кликни месец, за да видиш сметките му.")
+card = st.card("Разход по месеци", caption="Докосни месец за подробности." if ui.is_phone() else
+               "Кликни месец, за да видиш сметките му.")
 with card:
     period = ui.choose_period(book, prop)
-months, whole = period.months, period.whole
-rows = book.select(prop, months)
-if rows.empty:
+months = period.months
+if not have & set(months):
     card.info("За този период няма разходи.")
     ui.stop()
-average = insights.average(book, whole, prop)
-if not average.full:
-    basis = "още няма пълен месец"
-elif average.months[0] > whole[0]:
-    basis = f"{mm.label(average.months[0])} – {mm.label(average.months[-1])}"
-else:
-    basis = "от 1 пълен месец" if len(average.months) == 1 else f"от {len(average.months)} пълни месеца"
-unpaid = len(ui.without_invoice(book, whole, prop))
-span = mm.label(whole[0]) if len(whole) == 1 else f"{mm.label(whole[0])} – {mm.label(whole[-1])}"
-tiles = [("Общо", eur(sum(book.total(m, prop) for m in whole), 0),
-          span + (f", без {ui.count(unpaid, 'фактура', 'фактури')}" if unpaid else "")),
-         ("Средно на месец", eur(average.amount, 0), basis)]
-if prop is None and (joined := insights.since_new_flat(book, whole)):
-    new, together = joined
-    tiles.append((f"Средно с {ui.listed([names[p] for p in new])}", eur(together.amount, 0),
-                  f"от {mm.label(together.months[0])} насам"))
-if period.choice == ui.LAST_12 and (ahead := insights.forecast(book, store.recurring(), store.taxes(), prop,
-                                                              store.overrides())) and ahead.amount:
-    tiles.append(("За година напред", eur(ahead.amount, 0),
-                  "по сегашните цени" + (f", без {panels.without_heating(ahead, names)}" if ahead.without else "")))
-with card:
-    ui.html(ui.stats(tiles))
-    row = st.container(horizontal=True, vertical_alignment="center")
-    if row.button("Как е сметнато?", icon=":material/calculate:", type="tertiary", key="explain"):
-        panels.explain(book, period, prop)
-    with row:
-        ui.notices(book, period, prop)
 
+amounts = {m: book.by_service(m, prop) for m in months}
 absent = ui.without_invoice(book, months, prop)
 ghosts = [charts.Ghost(g.month, g.service, g.amount, ui.pair_name(g.property, g.service, names, prop), g.awaited)
           for g in absent]
@@ -195,16 +166,12 @@ for (p, service), covered in sorted(book.covered.items()):  # услуга, за
         begun[start] = [ui.pair_name(p, service, names, prop)]
 marks = {start: f"+ {ui.listed(who)}" for start, who in begun.items() if who}
 
-data = rows.pivot_table(index="month", columns="service", values="amount", aggfunc="sum").reindex(months)
-data = data[[s for s in SERVICES if s in data]].rename(columns=SERVICES)
-data["Общо"] = data.sum(axis=1)
-data.index = pd.Index([mm.label(m) for m in months], name="Месец")
 ui.chart_card(
     "Разход по месеци",
-    charts.monthly_stack(t, rows, months, ghosts=ghosts, faded=faded, marks=marks, average=average.amount, chosen=month),
-    data, "monthly", card=card,
+    lambda: charts.monthly_stack(t, amounts, ghosts=ghosts, faded=faded, marks=marks, chosen=month),
+    lambda: ui.by_service(amounts), "monthly", card=card,
     alt=f"Натрупани колони: разход по месеци от {mm.label(months[0])} до {mm.label(months[-1])}",
-    on_month=lambda m: panels.month_details(m, prop), months=months)
+    on_month=lambda m: panels.month_details(m, prop), months=months, aside=lambda: ui.notices(book, months, prop))
 
 # ---------- какво предстои ----------
 
@@ -222,19 +189,21 @@ if coming or ends:
 
 by_year = insights.by_year(book, prop)
 if len(by_year) > 1:
-    compare = pd.DataFrame({y: {n: by_year[y].get(f"{i:02d}") for i, n in enumerate(mm.MONTHS_FULL, 1)}
-                            for y in sorted(by_year)})
-    if len(same := compare.dropna()):  # едната година е с повече месеци, затова се събират само общите
-        compare.loc["Общо" if len(same) == 12 else f"Общо, {len(same)} мес."] = same.sum()
-    compare.index.name = "Месец"
+    def compare() -> pd.DataFrame:
+        table = pd.DataFrame({y: {n: by_year[y].get(f"{i:02d}") for i, n in enumerate(mm.MONTHS_FULL, 1)}
+                              for y in sorted(by_year)})
+        if len(same := table.dropna()):  # едната година е с повече месеци, затова се събират само общите
+            table.loc["Общо" if len(same) == 12 else f"Общо, {len(same)} мес."] = same.sum()
+        return table.rename_axis("Месец")
+
     last = max(by_year)  # нов апартамент през последната година: линията скача от него, а не от цените
     joins = {start: f"+ {ui.listed([names[p] for p, s in book.starts.items() if s == start and p != COMMON])}"
              for p, start in book.starts.items() if prop is None and p != COMMON and f"{last}-01" < start <= f"{last}-12"}
-    ui.chart_card("Година срещу година", charts.years(t, by_year, marks=joins), compare, "years",
+    ui.chart_card("Година срещу година", lambda: charts.years(t, by_year, marks=joins), compare, "years",
                   caption="Само месеци, за които ги има всички сметки. За една услуга избери я от филтъра горе.",
                   alt="Разход по месеци от януари до декември, по една линия за всяка година")
 
-changes = insights.year_over_year(book, whole[-12:], prop)
+changes = insights.year_over_year(book, period.whole[-12:], prop)
 if changes:
     with st.card("Спрямо същите месеци година по-рано", caption="„От потребление“ е разликата в количеството по "
                  "миналогодишната цена, а „от цена“ е останалото."):

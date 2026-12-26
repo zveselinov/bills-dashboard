@@ -36,8 +36,9 @@ def test_every_missing_invoice_is_noticed(store, load, day, hidden):
     """Периодите са по средата на месеца: съседните фактури покриват половината от липсващата между тях."""
     mine = periods(D(2026, 1, day), 10)
     load(*(water(i, *period) for i, period in enumerate(mine) if i not in hidden))
-    expected = {next(iter(mm.pieces(*mine[i]))) for i in hidden}
-    assert {m for _, m in absent(store, today=mine[-1][1])} == expected
+    found = [m for d in reversed(store.documents()) for m in d["months"]]
+    expected = {mm.add(found[0], i) for i in hidden}
+    assert len(found) == 10 - len(hidden) and {m for _, m in absent(store, today=mine[-1][1])} == expected
 
 
 def test_invoice_for_two_months_is_not_a_missing_one(store, load):

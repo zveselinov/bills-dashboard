@@ -281,3 +281,13 @@ def test_backup_once_a_day_and_the_first_of_every_month_forever(store, tmp_path)
 ])
 def test_month_ranges(months, text):
     assert mm.ranges(months) == text
+
+
+def test_price_entered_after_the_contract_is_the_same_after_a_restart(store):
+    """Договорът е от юни, цената се въвежда чак през ноември с „плащах толкова и преди това“."""
+    store.save_contract("internet", "lyulin", "Vivacom", date(2026, 5, 16), date(2027, 5, 15))
+    store.set_tariff("internet", "lyulin", 60.0, "year", "2026-11", backfill=True)
+    prices = store.recurring()
+    assert [p["valid_from"] for p in prices] == ["2026-06"] and Store(store.path).recurring() == prices
+    store.set_tariff("internet", "ovcha_kupel", 6.0, "month", "2026-11")  # без отметката е от ноември
+    assert [p["valid_from"] for p in store.recurring() if p["property"] == "ovcha_kupel"] == ["2026-11"]

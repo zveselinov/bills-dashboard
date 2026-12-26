@@ -13,7 +13,7 @@ from datetime import date, datetime
 from itertools import count
 from pathlib import Path
 
-from . import addresses
+from . import addresses, periods
 from .config import BGN_PER_EUR, COMMON, DB_PATH, DEFAULT_PROPERTIES
 from .contracts import OPERATORS, first_bill, same_operator
 from .pdf import Bill
@@ -283,7 +283,7 @@ class Store:
         rows = self._all(
             "SELECT d.*, a.property, a.address FROM documents d JOIN accounts a USING (provider, account) "
             "ORDER BY d.period_end DESC, d.issue_date DESC, d.id DESC")
-        return [_decoded(r) for r in rows]
+        return periods.assign([_decoded(r) for r in rows])
 
     def move_document(self, doc_id: int, stored_path: str) -> None:
         """PDF-ът вече е на друго място в папката. Празно: файлът го няма, данните от него остават."""
@@ -399,6 +399,7 @@ class Store:
             if not fixed.rowcount:
                 db.execute("INSERT INTO recurring (service, property, valid_from, amount, per, speed_mbps, backfill) "
                            "VALUES (?, ?, ?, ?, ?, ?, ?)", (*key, amount, per, speed_mbps, int(backfill)))
+                self._prices_follow_contracts(db)
 
     def delete_tariff(self, tariff_id: int) -> None:
         with self._db() as db:

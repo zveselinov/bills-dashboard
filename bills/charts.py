@@ -1,10 +1,11 @@
 """Графики (Plotly). Тънки колони, една ос, етикет само където носи информация."""
 from __future__ import annotations
 
-from collections.abc import Callable, Collection, Iterable
+import re
+from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass
+from math import ceil, floor, log10
 
-import pandas as pd
 import plotly.graph_objects as go
 
 from . import months as mm
@@ -16,6 +17,7 @@ from .ui import NBSP, eur, is_phone, num
 # Отдолу нагоре: спокойните услуги са основата, парното прави силуета най-отгоре.
 # Червено и жълто са разделени от синьото.
 STACK = (("fixed", "Постоянни"), ("electricity", "Ток"), ("water", "Вода"), ("heating", "Топлофикация"))
+CHECKED = False  # Plotly да провери всичко в графиката: отнема пет пъти колкото самата нея и го правят само тестовете
 
 
 @dataclass(frozen=True)
@@ -30,6 +32,20 @@ class Ghost:
 
 def stack_group(service: str) -> str:
     return service if service in ("electricity", "water", "heating") else "fixed"
+
+
+def stacked(amounts: Mapping[str, float]) -> dict[str, float]:
+    """услуга -> € става част от колоната -> €"""
+    out: dict[str, float] = {}
+    for service, amount in amounts.items():
+        out[stack_group(service)] = out.get(stack_group(service), 0.0) + amount
+    return out
+
+
+def extent(amounts: Mapping[str, float]) -> tuple[float, float]:
+    """Докъде стига колоната надолу и нагоре. Кредитно известие е под оста и не я прави по-ниска."""
+    parts = stacked(amounts).values()
+    return sum(v for v in parts if v < 0), sum(v for v in parts if v > 0)
 
 
 def _names(months: list[str]) -> list[str]:
@@ -57,8 +73,9 @@ class Chart:
     С add_bar() и add_annotation() всяка добавка проверява наново всичко досега и една графика отнема четири пъти повече.
     """
 
-    def __init__(self, layout: dict):
+    def __init__(self, layout: dict, width: int):
         self.layout, self.traces, self.notes, self.shapes = layout, [], [], []
+        self.width = width  # приблизително, px за всички колони: колко се побира над тях
 
     def bar(self, **trace) -> None:
         self.traces.append({"type": "bar", **trace})
@@ -71,14 +88,11 @@ class Chart:
 
     def pointer(self, t: Tokens, **annotation) -> None:
         """Надпис с чертичка до колоната, за която е."""
-        self.note(color=t.ink, size=13, ax=0, showarrow=True, arrowhead=0, arrowwidth=1, arrowcolor=t.muted, standoff=3,
-                  **annotation)
+        self.note(color=t.ink, size=11 if is_phone() else 13, ax=0, showarrow=True, arrowhead=0, arrowwidth=1,
+                  arrowcolor=t.muted, standoff=3, **annotation)
 
     def vertical(self, x: float, line: dict) -> None:
         self.shapes.append(dict(type="line", x0=x, x1=x, xref="x", y0=0, y1=1, yref="y domain", line=line))
-
-    def horizontal(self, y: float, line: dict) -> None:
-        self.shapes.append(dict(type="line", x0=0, x1=1, xref="x domain", y0=y, y1=y, yref="y", line=line))
 
     def band(self, at: int, color: str) -> None:
         """Фон зад целия месец."""
@@ -108,28 +122,54 @@ class Chart:
             self.beginning(t, at, text, left=left, yshift=-17 * level, **behind)
         return len(rows)
 
+    def _room(self) -> dict[str, int]:
+        """Полетата, които надписите по осите и легендата така или иначе ще поискат.
+
+        Дадени отначало, Plotly чертае графиката веднъж, а не два пъти. Ако не стигнат, пак ги разширява сам.
+        """
+        y, given = self.layout["yaxis"], self.layout["margin"]
+        low, high = y["range"]
+        rough = (high - low) / y["nticks"] if high > low else 1.0
+        power = 10.0 ** floor(log10(rough))
+        step = power * next((k for k in (2, 5) if rough <= k * power), 10)  # така избира и той
+        digits = int(y["tickformat"][2:-1]) if "tickformat" in y else max(0, -floor(log10(step) + 1e-9))
+        numbers = [num(i * step, digits) + y["ticksuffix"] for i in range(ceil(low / step), floor(high / step) + 1)]
+        left = max((sum(3.4 if c in f",{NBSP}" else 8.2 for c in text) for text in numbers), default=0)
+        right, places = given["r"], self.layout["xaxis"]["categoryarray"]
+        for n in self.notes:  # надписът над последната колона е по-широк от нея и краят му би се отрязал
+            if n["x"] in places and "xanchor" not in n:
+                longest = max(map(len, re.sub("<(?!br)[^>]*>", "", n["text"]).split("<br>")))
+                beside = (len(places) - 0.4 - places.index(n["x"])) * self.width / len(places)
+                right = max(right, ceil(longest * n["font"]["size"] * 0.55 / 2 - beside) + 4)
+        right = min(right, 24) if is_phone() else right  # с повече легендата става на четири реда
+        named = [trace["name"] for trace in self.traces if trace.get("showlegend", True)]
+        rows = ceil(sum(8 * len(name) + 40 for name in named) / self.width) if is_phone() else 1
+        return dict(l=ceil(left) + 10, r=right, t=25 + 21 * max(rows, 1) if given["t"] > 14 else given["t"],
+                    b=45 if any("<br>" in text for text in self.layout["xaxis"]["ticktext"]) else 28)
+
     def figure(self) -> go.Figure:
+        self.layout["margin"] = self._room()
         more = {name: made for name, made in (("annotations", self.notes), ("shapes", self.shapes)) if made}
-        return go.Figure(data=self.traces, layout=self.layout | more)
+        return go.Figure(data=self.traces, layout=self.layout | more, _validate=CHECKED)
 
 
 def _base(t: Tokens, months: list[str], height: int, *, legend: bool, suffix: str = "", narrow: bool = False) -> Chart:
     vals, text = _ticks(months, narrow or is_phone())
     return Chart(dict(
-        height=height, margin=dict(l=8, r=8, t=34 if legend else 12, b=8),
+        height=height, margin=dict(l=8, r=8, t=34 if legend else 14, b=8),
         paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
         font=dict(family="'Sofia Sans', system-ui, sans-serif", size=14, color=t.muted),
         separators=f",{NBSP}", barmode="relative", barcornerradius=4,
         hovermode="x unified", dragmode=False,
         hoverlabel=dict(bgcolor=t.surface, bordercolor=t.axis, font=dict(size=14, color=t.ink)),
         legend=dict(orientation="h", x=0, y=1.02, yanchor="bottom", traceorder="reversed",
-                    font=dict(color=t.muted), itemclick=False, itemdoubleclick=False),
+                    font=dict(color=t.muted, size=13 if is_phone() else 14), itemclick=False, itemdoubleclick=False),
         xaxis=dict(type="category", categoryorder="array", categoryarray=_names(months), range=[-0.6, len(months) - 0.4],
                    tickmode="array", tickvals=vals, ticktext=text, tickangle=0, fixedrange=True,
                    showgrid=False, showline=False, showspikes=False, automargin=True),
         yaxis=dict(fixedrange=True, gridcolor=t.grid, gridwidth=1, zerolinecolor=t.axis, zerolinewidth=1,
                    ticksuffix=suffix, separatethousands=True, automargin=True, nticks=6),
-    ))
+    ), width=300 if is_phone() else 430 if narrow else 980)
 
 
 def _bar_width(n: int) -> float:
@@ -164,83 +204,77 @@ def _drawn(values: Iterable[float], top: float) -> list[float | None]:
     return [v if abs(v) > 0.004 * top else None for v in values]
 
 
-def monthly_stack(t: Tokens, df: pd.DataFrame, months: list[str], *, height: int = 380, y_max: float | None = None,
-                  y_min: float | None = None, ghosts: Collection[Ghost] = (), faded: Collection[str] = (),
-                  marks: dict[str, str] | None = None, average: float | None = None, chosen: str = "",
+def monthly_stack(t: Tokens, amounts: Mapping[str, Mapping[str, float]], *, height: int = 380,
+                  y_max: float | None = None, y_min: float | None = None, ghosts: Collection[Ghost] = (),
+                  faded: Collection[str] = (), marks: dict[str, str] | None = None, chosen: str = "",
                   narrow: bool = False) -> go.Figure:
-    """Разход по месеци, натрупан по услуги.
+    """Разход по месеци, натрупан по услуги. amounts: месец -> услуга -> €.
 
     ghosts: липсващите фактури; faded: непълни месеци, за които и очаквана сума няма, рисуват се избледнели;
     marks: месец -> какво започва тогава; chosen: месецът, който се разглежда горе, е с фон.
     """
-    marks = marks or {}
+    marks, months = marks or {}, list(amounts)
     missing: dict[str, list[Ghost]] = {}
     for g in ghosts:
         missing.setdefault(g.month, []).append(g)
     chart = _base(t, months, height, legend=True, suffix=f"{NBSP}€", narrow=narrow)
-    pivot = (df.assign(group=df["service"].map(stack_group))
-             .pivot_table(index="month", columns="group", values="amount", aggfunc="sum")
-             .reindex(months).fillna(0.0))
+    columns = {m: stacked(services) for m, services in amounts.items()}
+    lows, tops = ({m: extent(services)[i] for m, services in amounts.items()} for i in (0, 1))
     opacity = [0.4 if m in faded else 1.0 for m in months]
     clicked = {state: {"marker": {"opacity": 1}} for state in ("selected", "unselected")}  # кликът не избледнява другите
-    highest = y_max or float(pivot.clip(lower=0).sum(axis=1).max()) or 1.0
+    highest = y_max or max(tops.values()) or 1.0
     for key, name in STACK:
-        if key not in pivot or not pivot[key].abs().sum():
+        values = [columns[m].get(key, 0.0) for m in months]
+        if not any(values):
             continue
-        ys = _drawn(pivot[key], highest)
+        ys = _drawn(values, highest)
         chart.bar(name=name, x=_names(months), y=ys, width=_bar_width(len(months)),
                   marker=dict(color=getattr(t, key), opacity=opacity, line=_gap(t, months, ys, highest)),
-                  customdata=[eur(v) for v in pivot[key]],
+                  customdata=[eur(v) for v in values],
                   hovertemplate="<b>%{customdata}</b>  " + name + "<extra></extra>", **clicked)
-    totals = pivot.sum(axis=1)
-    tops = pivot.clip(lower=0).sum(axis=1)
+    totals = {m: sum(columns[m].values()) for m in months}
     for key, name in STACK:
         expected = {m: sum(g.amount or 0.0 for g in gs if stack_group(g.service) == key) for m, gs in missing.items()}
         if any(expected.values()):
             chart.bar(name=name, x=_names(months), y=[expected.get(m) or None for m in months], hoverinfo="skip",
                       width=_bar_width(len(months)), marker=_hatched(getattr(t, key)), showlegend=False, **clicked)
-            tops = tops.add(pd.Series(expected), fill_value=0.0).reindex(months)
+            tops = {m: top + expected.get(m, 0.0) for m, top in tops.items()}
     # Невидими точки: дават реда „Общо“ в подсказката
     chart.scatter(
-        x=_names(months), y=tops, mode="markers", marker=dict(size=1, opacity=0), showlegend=False, name="Общо",
+        x=_names(months), y=[*tops.values()], mode="markers", marker=dict(size=1, opacity=0), showlegend=False, name="Общо",
         customdata=[[eur(totals[m]), "".join(f"<br><b>{f'около {eur(g.amount)}' if g.amount else '?'}</b>  {g.name}, "
                                              f"{'чака се' if g.awaited else 'липсва'}" for g in missing.get(m, ()))]
                     for m in months],
         hovertemplate="<b>%{customdata[0]}</b>  Общо%{customdata[1]}<extra></extra>",
     )
-    labelled = {months[-1], totals.idxmax()}
-    if is_phone() and totals.idxmax() == mm.add(months[-1], -1):
-        labelled = {months[-1]}  # две числа над съседни колони не се побират
-    for m in labelled:
-        chart.note(x=mm.label(m, full=True), y=tops[m], text=f"<b>{num(totals[m], 0)}{NBSP}€</b>", yshift=12, color=t.ink,
-                   size=14)
-    absent = [g for g in ghosts if not g.awaited]
+    size = 11 if is_phone() else 13
+    texts = {m: num(v, 0) for m, v in totals.items() if m not in missing and abs(v) > 0.02 * highest}
+    longest = max(map(len, texts.values()), default=0) * size * 0.6 + 3
+    if len(months) > 24 or longest > chart.width / len(months):  # не се побират: само най-важните
+        texts = {m: text for m, text in texts.items() if m in (chosen or months[-1], max(months, key=totals.get))}
+    for m, text in texts.items():
+        chart.note(x=mm.label(m, full=True), y=tops[m], text=f"<b>{text}</b>", yshift=11, color=t.ink, size=size)
     apart = "<br>" if narrow or is_phone() else " "
     notes: dict[str, list[str]] = {}  # месец -> какво пише над него
-    for service in dict.fromkeys(g.service for g in absent):
-        for run in _runs([g.month for g in absent if g.service == service]):
-            notes.setdefault(run[len(run) // 2], []).append(f"липсва{apart}{SERVICES[service].lower()}")
-    for m, gs in missing.items():  # между първата и последната сметка за месеца минават две седмици
-        if waiting := [g for g in gs if g.awaited]:
-            notes.setdefault(m, []).append(f"чака се{apart}{SERVICES[waiting[0].service].lower()}" if len(waiting) == 1
-                                           else f"чакат се{apart}{len(waiting)} фактури")
+    for awaited, one, many in ((False, "липсва", "липсват"), (True, "чака се", "чакат се")):
+        told = {m: f"{one}{apart}{SERVICES[mine[0].service].lower()}" if len(mine) == 1 else
+                f"{many} {len(mine)}" if is_phone() else f"{many}{apart}{len(mine)} фактури"
+                for m, gs in missing.items() if (mine := [g for g in gs if g.awaited == awaited])}
+        for text in dict.fromkeys(told.values()):
+            for run in _runs([m for m, same in told.items() if same == text]):
+                notes.setdefault(run[len(run) // 2], []).append(text)
     level, last = 0, -99
-    for middle, texts in sorted(notes.items()):
+    for middle, said in sorted(notes.items()):
         at = months.index(middle)
         level = level + 1 if (at - last) / len(months) < 0.14 else 0  # съседните надписи са един над друг
         last = at
-        chart.pointer(t, x=mm.label(middle, full=True), y=tops[middle], ay=-34 - 20 * level, text="<br>".join(texts),
-                      yshift=22 if middle in labelled else 0)
+        chart.pointer(t, x=mm.label(middle, full=True), y=tops[middle], ay=-34 - 20 * level, text="<br>".join(said),
+                      yshift=22 if middle in texts else 0)
     levels = chart.beginnings(t, [(months.index(m), marks[m]) for m in sorted(marks) if m in months[1:]], len(months))
-    if average:  # пунктирана линия; името и числото са вдясно от графиката, за да не лягат върху колона
-        chart.horizontal(average, dict(color=t.muted, width=1.5, dash="6px,4px"))
-        chart.note(x=1, xref="paper", y=average, text=f"средно<br>{num(average, 0)}{NBSP}€", xanchor="left",
-                   yanchor="middle", xshift=6, align="left", color=t.muted, size=13)
-        chart.layout["margin"]["r"] = 70
     if chosen in months:
         chart.band(months.index(chosen), t.grid)
-    top = y_max if y_max is not None else float(tops.max() or 1) * (1.16 + 0.05 * max(levels - 1, 0))
-    low = y_min if y_min is not None else min(0.0, float(pivot.clip(upper=0).sum(axis=1).min()) * 1.3)
+    top = y_max if y_max is not None else (max(tops.values()) or 1.0) * (1.16 + 0.05 * max(levels - 1, 0))
+    low = y_min if y_min is not None else min(lows.values()) * 1.3
     chart.layout["yaxis"]["range"] = [low, top]
     return chart.figure()
 

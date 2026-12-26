@@ -76,11 +76,14 @@ if certain:  # преди договора и първата въведена с
     shown = {m: p for m, p in paid.items() if m >= min(min(certain), mm.add(this_month, -11))}
     starts = {contracts.first_bill(c["signed"]): c["operator"]
               for c in contracts.history(store.contracts(), *PHONE) if c["signed"]}
-    table = pd.DataFrame({"Платено, €": {m: p.amount for m, p in shown.items()},
-                          "По договор, €": {m: p.price for m, p in shown.items()},
-                          "Над договора, €": {m: p.extra for m, p in shown.items()}}, dtype=float)
-    table.index = pd.Index([mm.label(m) for m in shown], name="Месец")
-    ui.chart_card("Телефонът по месеци", charts.payments(t, shown, {m: o for m, o in starts.items() if m in shown}),
+
+    def table() -> pd.DataFrame:
+        return pd.DataFrame([[p.amount, p.price, p.extra] for p in shown.values()], dtype=float,
+                            columns=["Платено, €", "По договор, €", "Над договора, €"],
+                            index=pd.Index(map(mm.label, shown), name="Месец"))
+
+    ui.chart_card("Телефонът по месеци",
+                  lambda: charts.payments(t, shown, {m: o for m, o in starts.items() if m in shown}),
                   table, "phone", alt="Платено за телефон по месеци")
 
 panels.contract_history("phone", today)

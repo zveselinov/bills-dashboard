@@ -67,8 +67,7 @@ def within(values: Series, months: list[str]) -> Series:
 
 def paid(service: str, p: str, months: list[str]) -> Series:
     """месец -> € за услугата, както в таблото."""
-    rows = book.select(p, months)
-    return rows[rows["service"] == service].groupby("month")["amount"].sum().to_dict()
+    return {m: amount for m in months if (amount := book.bills(m, p).get((p, service))) is not None}
 
 
 def without_invoice(service: str, p: str) -> Series:
@@ -131,19 +130,22 @@ def card(service: str, flat: Flat, title: str, months: list[str], top: float, wi
     if len(parts) > 1:
         columns[f"Общо, {unit}"] = within(whole, months), ui.PLACES[unit]
     columns |= {"Сума, €": (cost, 2)} | flat.more
-    fig = charts.bars(t, months, parts, unit, ui.PLACES[unit], ghosts=flat.missing, told=told, y_max=top, roomy=roomy,
-                      height=290 if wide else 260, label=short)
+
+    def chart():
+        return charts.bars(t, months, parts, unit, ui.PLACES[unit], ghosts=flat.missing, told=told, y_max=top, roomy=roomy,
+                           height=290 if wide else 260, label=short)
+
     bill = usage.last_invoice(docs, service, flat.prop, months)
 
     def invoice() -> None:
         panels.last_invoice(bill, usage.lines(bill, flat.hot))
-        mine = list(mm.pieces(bill["period_start"], bill["period_end"]))
+        mine = list(bill["months"])
         booked = sum(cost.get(m, 0.0) for m in mine)
         if set(mine) <= set(months) and abs(booked - bill["total_eur"]) >= 0.01:
             st.caption(f"След изравняването за {mm.ranges(mine)} в сметките влизат {eur(booked)}.")
 
     ui.chart_card(
-        f"{title}, {unit}", fig, frame({name: values for name, (values, _) in columns.items()}, months),
+        f"{title}, {unit}", chart, lambda: frame({name: values for name, (values, _) in columns.items()}, months),
         f"{service}_{flat.prop}", digits={name: places for name, (_, places) in columns.items()},
         lead=tiles(service, flat, months),
         aside=invoice if bill else None, wide=wide, alt=f"{ui.pair_name(flat.prop, service, names)}: {unit} по месеци")
@@ -152,17 +154,17 @@ def card(service: str, flat: Flat, title: str, months: list[str], top: float, wi
 # ---------- ток, вода, парно ----------
 
 def dials(service: str, p: str) -> dict[str, tuple[Series, int]]:
-    return {f"{name}, показание": (values, 0) for name, values in usage.readings(docs, service, p).items()}
+    return {f"{name}, показание": (values, 0) for name, values in ui.measured(usage.readings, service, p).items()}
 
 
 def electricity(p: str) -> Flat:
-    power = usage.electricity(docs, p)
+    power = ui.measured(usage.electricity, p)
     return Flat(p, [("Дневна", power.day, t.electricity), ("Нощна", power.night, t.electricity_night)],
                 without_invoice("electricity", p), dials("electricity", p))
 
 
 def water(p: str) -> Flat:
-    flow, hot = usage.water_months(docs, p), usage.hot_meter(docs, p)
+    flow, hot = ui.measured(usage.water_months, p), ui.measured(usage.hot_meter, p)
     missing = {m: flow.missing.get(m, qty) for m, qty in without_invoice("water", p).items()}
     parts = [("Вода", flow.used, t.water)]
     if hot:
@@ -173,8 +175,8 @@ def water(p: str) -> Flat:
 
 
 def heating(p: str) -> Flat:
-    heat = usage.heating(docs, p)
-    weather = {h.month: h for h in insights.heating_months(docs, p)}
+    heat = ui.measured(usage.heating, p)
+    weather = {h.month: h for h in ui.measured(insights.heating_months, p)}
     parts = [("Отопление", heat.heating, t.heating), ("Топла вода", heat.hot_water, t.hot_water)]
     if within(heat.undivided, period.months):
         parts.append(("Без разбивка", heat.undivided, t.fixed))
@@ -185,7 +187,7 @@ def heating(p: str) -> Flat:
 
 def heating_details(p: str, months: list[str]) -> None:
     """За какво са парите, колко струва топлата вода и дали отоплението е повече заради студа."""
-    heat = usage.heating(docs, p)
+    heat = ui.measured(usage.heating, p)
     cost = [("Отопление", heat.heating_cost, t.heating), ("Топла вода", heat.hot_water_cost, t.hot_water),
             ("Без разбивка", heat.undivided_cost, t.fixed), ("Дялово разпр.", heat.fees, t.fixed)]
     sums = [(name, sum(within(values, months).values()), color) for name, values, color in cost]
@@ -193,14 +195,14 @@ def heating_details(p: str, months: list[str]) -> None:
     with left.card("За какво са парите за парно"):
         ui.html(ui.bars([row for row in sums if row[1] >= 0.01]))
     if hot := usage.hot_water(docs, p, months):
-        cold = max(usage.price_months(docs, "water", [p]).get("", {}).items(), default=(None, 0.0))[1]
+        cold = max(ui.measured(usage.price_months, "water", (p,)).get("", {}).items(), default=(None, 0.0))[1]
         with middle.card("Колко струва 1 m³ топла вода"):
             ui.html(f'<p class="b-big">{eur(hot.per_m3 + cold)}</p>')
             text = f"{eur(hot.per_m3)} за топленето" + (f" и {eur(cold)} за самата вода." if cold else ".")
             if not sums[2][1] and (whole := sum(value for _, value, _ in sums)):
                 text += f" Топлата вода е {sums[1][1] / whole:.0%} от парното, {ui.measure(hot.m3, 'm³')} за периода."
             st.write(text)
-    known = {h.month: h for h in insights.heating_months(docs, p)}
+    known = {h.month: h for h in ui.measured(insights.heating_months, p)}
     if visible := [m for m in months if m in known]:
         with right.card("Студ или повече топлене?"):
             st.markdown(weather_text(known[visible[-1]], known.get(mm.add(visible[-1], -12))))
@@ -218,17 +220,17 @@ def weather_text(now: insights.HeatingMonth, before: insights.HeatingMonth | Non
 
 
 def reconciled(p: str, months: list[str]) -> None:
-    heat = usage.heating(docs, p)
+    heat = ui.measured(usage.heating, p)
     fixed_months = sorted(m for m in heat.reconciled if m in months)
     if not fixed_months:
         return
     invoiced = {m: heat.billed[m] for m in fixed_months}
     actual = {m: heat.actual[m] for m in fixed_months}
     ui.chart_card(
-        "Прогнозно срещу реално парно, €", charts.bars(
+        "Прогнозно срещу реално парно, €", lambda: charts.bars(
             t, months, [("След изравняване", actual, t.heating)], "€", 2, height=280,
             line=("По прогнозни фактури", invoiced)),
-        frame({"По прогнозни фактури, €": invoiced, "След изравняване, €": actual}, months), "heat_reconciled",
+        lambda: frame({"По прогнозни фактури, €": invoiced, "След изравняване, €": actual}, months), "heat_reconciled",
         caption=f"Фактурирани {eur(sum(invoiced.values()))}, реално {eur(sum(actual.values()))}. "
                 "В сметките влиза реалното.")
 
@@ -249,13 +251,13 @@ def price_card(service: str, title: str, digits: int, prices: dict[str, Series])
     shades = {NIGHT: t.electricity_night}
     series = [(PARTS[part].capitalize() or "Цена", within(values, months), shades.get(part, theme.service_color(t, service)))
               for part, values in prices.items()]
-    ui.chart_card(title, charts.lines(t, months, series, title.split(", ")[1], digits, steps=True, height=260),
-                  frame({name: values for name, values, _ in series}, months), f"price_{service}", digits=digits,
+    ui.chart_card(title, lambda: charts.lines(t, months, series, title.split(", ")[1], digits, steps=True, height=260),
+                  lambda: frame({name: values for name, values, _ in series}, months), f"price_{service}", digits=digits,
                   caption=f"{', '.join(changes)} за година" if changes else None)
 
 
 def all_prices() -> None:
-    found = {service: {part: values for part, values in usage.price_months(docs, service, chosen).items()
+    found = {service: {part: values for part, values in ui.measured(usage.price_months, service, tuple(chosen)).items()
                        if within(values, windows[service])} for service, *_ in PRICES}
     cards = [row for row in PRICES if found[row[0]]]
     if not cards:

@@ -1,5 +1,4 @@
 """Апартаментите един до друг, с еднаква скала."""
-import pandas as pd
 import streamlit as st
 
 from bills import charts, insights, panels, theme, ui, usage
@@ -16,7 +15,7 @@ if book.rows.empty:
 names = ui.store().properties()
 period = ui.choose_period(book)
 months = period.months
-apartments = [p for p in names if p != COMMON and not book.select(p, months).empty]
+apartments = [p for p in names if p != COMMON and book.known(p) & set(months)]
 if not apartments:
     st.info("Няма разходи по апартаменти за този период.")
     panels.flats_card()
@@ -25,33 +24,32 @@ if not apartments:
 # ---------- една и съща скала, иначе сравнението лъже ----------
 
 absent = ui.without_invoice(book, months)
-totals = book.select(None, months).groupby(["property", "month"])["amount"].sum()
-for g in absent:
-    totals[(g.property, g.month)] = totals.get((g.property, g.month), 0.0) + (g.amount or 0.0)
-highest = max(totals[p].max() for p in apartments) * 1.16
-credits = book.select(None, months).query("amount < 0").groupby(["property", "month"])["amount"].sum()
-lowest = min(credits.min() * 1.3, 0.0) if len(credits) else 0.0
+amounts = {p: {m: book.by_service(m, p) for m in months} for p in apartments}
+extents = {(p, m): charts.extent(services) for p, mine in amounts.items() for m, services in mine.items()}
+ghostly = {key: sum(g.amount or 0.0 for g in absent if (g.property, g.month) == key) for key in extents}
+highest = (max(top + ghostly[key] for key, (_, top) in extents.items()) or 1.0) * 1.16
+lowest = min(low for low, _ in extents.values()) * 1.3
+
+
+def flat(prop: str) -> None:
+    ghosts = [charts.Ghost(g.month, g.service, g.amount, SERVICES[g.service], g.awaited)
+              for g in absent if g.property == prop]
+    average = insights.average(book, period.ending(book.last_complete(prop) or months[-1]), prop)
+    full = len(average.months)  # от два зимни месеца с парно не се вижда колко е годината
+    span = f", {eur(12 * average.amount, 0)} на година" if full >= 12 else f" (по {ui.count(full, 'месец', 'месеца')})"
+    ui.chart_card(
+        names[prop],
+        lambda: charts.monthly_stack(t, amounts[prop], height=320, y_max=highest, y_min=lowest, ghosts=ghosts, narrow=True),
+        lambda: ui.by_service(amounts[prop]), f"apartment_{prop}",
+        caption=f"Средно {eur(average.amount, 0)} на месец{span}" if average.full else None,
+        alt=f"Разход по месеци за {names[prop]}",
+        on_month=lambda m: panels.month_details(m, prop), months=months)
+
 
 for start in range(0, len(apartments), 2):
     for column, prop in zip(st.columns(2, gap="medium"), apartments[start:start + 2]):
-        rows = book.select(prop, months)
-        ghosts = [charts.Ghost(g.month, g.service, g.amount, SERVICES[g.service], g.awaited)
-                  for g in absent if g.property == prop]
-        average = insights.average(book, period.ending(book.last_complete(prop) or months[-1]), prop)
-        full = len(average.months)
-        data = rows.pivot_table(index="month", columns="service", values="amount", aggfunc="sum").reindex(months)
-        data = data[[s for s in SERVICES if s in data]].rename(columns=SERVICES)
-        data["Общо"] = data.sum(axis=1)
-        data.index = pd.Index([mm.label(m) for m in months], name="Месец")
         with column:
-            ui.chart_card(
-                names[prop],
-                charts.monthly_stack(t, rows, months, height=320, y_max=highest, y_min=lowest, ghosts=ghosts, narrow=True),
-                data, f"apartment_{prop}",
-                caption=f"Средно {eur(average.amount, 0)} на месец, {eur(12 * average.amount, 0)} на година"
-                        + (f" (по {ui.count(full, 'месец', 'месеца')})" if full < 12 else "") if average.full else None,
-                alt=f"Разход по месеци за {names[prop]}",
-                on_month=lambda m, p=prop: panels.month_details(m, p), months=months)
+            flat(prop)
 
 # ---------- последният месец, услуга по услуга ----------
 
@@ -60,17 +58,16 @@ month = book.last_complete(None, months)
 left, right = st.columns([1.5, 1], gap="medium") if len(apartments) <= 3 else (st.container(), st.container())
 if month:
     present = [p for p in apartments if book.total(month, p)]
-    cells = book.select(None, [month]).pivot_table(index="service", columns="property", values="amount", aggfunc="sum")
+    cells = {p: book.by_service(month, p) for p in present}
     late = {(g.property, g.service): "чака се" if g.awaited else "липсва" for g in ui.without_invoice(book, [month])}
 
     def cell(s: str, p: str) -> str:
-        known = s in cells.index and p in cells and pd.notna(cells.at[s, p])
-        return num(cells.at[s, p]) if known else f'<span class="b-muted">{late.get((p, s), "няма")}</span>'
+        return num(cells[p][s]) if s in cells[p] else f'<span class="b-muted">{late.get((p, s), "няма")}</span>'
 
     body = [[f"{ui.key(t, s)}{SERVICES[s]}", *(cell(s, p) for p in present)] for s in SERVICES
-            if any((p, s) in late or (s in cells.index and p in cells and pd.notna(cells.at[s, p])) for p in present)]
+            if any((p, s) in late or s in cells[p] for p in present)]
     sums = {p: book.total(month, p) for p in present}
-    fixed = {p: cells[p].reindex(FIXED).sum() for p in present}
+    fixed = {p: sum(cells[p].get(s, 0.0) for s in FIXED) for p in present}
     body.append(["от тях постоянни"] + [f"{num(fixed[p])} <span class='b-muted'>({fixed[p] / sums[p]:.0%})</span>"
                                         if fixed[p] else '<span class="b-muted">няма</span>' for p in present])
     body.append(["Общо"] + [num(sums[p]) for p in present])
@@ -81,7 +78,7 @@ if month:
 
 def usual(service: str, p: str) -> str:
     """Средно на месец за периода, в мярката от фактурата."""
-    used = [v for m, v in usage.monthly(ui.documents(), service, p).items() if m in months]
+    used = [v for m, v in ui.measured(usage.monthly, service, p).items() if m in months]
     return ui.measure(sum(used) / len(used), UNITS[service]) if used else '<span class="b-muted">няма</span>'
 
 

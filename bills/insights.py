@@ -10,17 +10,8 @@ from typing import NamedTuple
 
 from . import contracts, usage
 from . import months as mm
-from .config import COMMON, RECURRING, SERVICES
-from .ledger import (
-    ACTIVE_MONTHS,
-    Ledger,
-    group_recurring,
-    monthly_amount,
-    price_in,
-    tariff_for,
-    tax_amount,
-    tax_year,
-)
+from .config import RECURRING, SERVICES
+from .ledger import Ledger, group_recurring, monthly_amount, tariff_for, tax_amount, tax_year
 
 
 @dataclass
@@ -225,9 +216,9 @@ def by_year(ledger: Ledger, prop: str | None = None) -> dict[str, dict[str, floa
     """година -> {'01': сума, ...}, само за месеци, в които ги има всички сметки."""
     since = ledger.full_since(ledger.months, prop)
     out: dict[str, dict[str, float]] = {}
-    for month, total in ledger.select(prop).groupby("month")["amount"].sum().items():
+    for month in sorted(ledger.known(prop)):
         if month >= since and ledger.is_complete(month, prop):
-            out.setdefault(month[:4], {})[month[5:]] = float(total)
+            out.setdefault(month[:4], {})[month[5:]] = ledger.total(month, prop)
     return out
 
 
@@ -241,119 +232,10 @@ class Average:
 
 def average(ledger: Ledger, months: list[str], prop: str | None = None) -> Average:
     """Само от месеците, за които ги има всички сметки. Докато няма такива, от всички с данни."""
-    since, have = ledger.full_since(months, prop), set(ledger.select(prop, months)["month"])
-    counted = [m for m in months if m in have and m >= since and ledger.is_complete(m, prop)]
-    used = counted or [m for m in months if m in have]
+    since, known = ledger.full_since(months, prop), ledger.known(prop)
+    counted = [m for m in months if m in known and m >= since and ledger.is_complete(m, prop)]
+    used = counted or [m for m in months if m in known]
     return Average(sum(ledger.total(m, prop) for m in used) / max(len(used), 1), used, bool(counted))
-
-
-def since_new_flat(ledger: Ledger, months: list[str]) -> tuple[list[str], Average] | None:
-    """Апартамент, появил се по средата на периода: (кой, средният месец с него). Общото средно е по-ниско от него."""
-    flats = {p: start for p, start in ledger.starts.items() if p != COMMON}
-    joined = max(flats.values(), default="")
-    if not flats or not months[0] < joined <= months[-1]:
-        return None
-    together = [m for m in average(ledger, months).months if m >= joined]
-    if not together:
-        return None
-    return [p for p, start in flats.items() if start == joined], Average(
-        sum(ledger.total(m) for m in together) / len(together), together)
-
-
-class Priced(NamedTuple):
-    """Количество по последната известна цена."""
-    name: str  # дневна, нощна или празно
-    qty: float
-    price: float
-
-
-@dataclass(frozen=True)
-class Ahead:
-    """Един разход през следващите 12 месеца и от какво е сметнат."""
-    property: str
-    service: str
-    amount: float
-    known: int = 12                  # мерена услуга: от колко месеца се съди
-    parts: tuple[Priced, ...] = ()   # количеството за тези месеци
-    rest: float = 0.0                # и таксите за тях, които не зависят от количеството
-    monthly: tuple[float, ...] = ()  # постоянен разход: по колко е всеки от дванайсетте месеца
-
-
-def at_current_prices(bills: list[Bill]) -> tuple[tuple[Priced, ...], float]:
-    """(същите количества по последната цена, останалото). Таксите и сметките без количество остават, каквито са били.
-
-    bills: по реда на месеците.
-    """
-    qty, latest, rest = defaultdict(float), {}, 0.0
-    for b in bills:
-        if isnan(b.price):
-            rest += b.amount
-        else:
-            qty[b.part] += b.qty
-            latest[b.part] = b.price
-            rest += b.amount - b.qty * b.price
-    return tuple(Priced(part, qty[part], latest[part]) for part in latest), rest
-
-
-@dataclass(frozen=True)
-class Outlook:
-    """Следващите 12 месеца, разход по разход."""
-    lines: list[Ahead]
-    without: list[str]  # апартаментите, чието парно още не може да се предвиди
-
-    @property
-    def amount(self) -> float:
-        return sum(x.amount for x in self.lines)
-
-
-def forecast(ledger: Ledger, recurring: list[dict], taxes: list[dict], prop: str | None = None,
-             overrides: Mapping[tuple[str, str, str], float] | None = None) -> Outlook | None:
-    """Следващите 12 месеца: ток, вода и парно колкото през последната година, но по сегашните цени.
-
-    Постоянните разходи са по вече известните цени за всеки месец, а въведеното за месец напред (overrides) е точната му
-    сума. Еднократните не се повтарят. Сметка само с два месеца данни влиза с дванайсет такива. Това не важи за парното:
-    два зимни месеца не са година. Без пълни 12 месеца прогноза няма, а ако е така само в новия апартамент, е без него.
-    """
-    last = ledger.last_complete(prop) or ledger.months[-1]  # сметките за новия месец идват една по една
-    past, ahead = mm.span(mm.add(last, -11), last), mm.span(mm.add(last, 1), mm.add(last, 12))
-    bills: dict[tuple[str, str], list[tuple[str, Bill]]] = defaultdict(list)  # книгата е подредена по месеци
-    for p, service, month, source, *bill in zip(
-            *(ledger.rows[c] for c in ("property", "service", "month", "source", *Bill._fields))):
-        if source in ("pdf", "excel", "manual"):
-            bills[p, service].append((month, Bill(*bill)))
-    out, without = [], []
-    for (p, service), covered in ledger.covered.items():
-        known = [m for m in past if m in covered]
-        if prop not in (None, p) or not known or known[-1] < mm.add(last, -ACTIVE_MONTHS):  # спряна партида
-            continue
-        if service == "heating" and len(known) < 12:
-            without.append(p)
-            continue
-        parts, rest = at_current_prices([bill for month, bill in bills[p, service] if month in known])
-        whole = sum(x.qty * x.price for x in parts) + rest
-        out.append(Ahead(p, service, 12 * whole / len(known), len(known), parts, rest))
-    if without and not any(x.service == "heating" for x in out):
-        return None
-    groups, written = group_recurring(recurring), overrides or {}
-    for p, service in dict.fromkeys([*groups, *((p, s) for s, p, m in written if m in _lately(last))]):
-        if prop in (None, p) and service in ledger.services:
-            tariffs = groups.get((p, service))  # без цена, само с платеното: и нататък колкото последно
-            usual = next((written[service, p, m] for m in _lately(last) if (service, p, m) in written), 0.0)
-            monthly = tuple(written.get((service, p, m), price_in(tariffs, m) if tariffs else usual) for m in ahead)
-            out.append(Ahead(p, service, sum(monthly), monthly=monthly))
-    for p in dict.fromkeys(item["property"] for item in taxes):
-        if prop in (None, p) and "tax" in ledger.services:
-            monthly = tuple(sum(tax_amount(item, int(m[:4]), ledger.starts.get(p, ""))[0] or 0.0 for item in taxes
-                                if item["property"] == p) / 12 for m in ahead)
-            out.append(Ahead(p, "tax", sum(monthly), monthly=monthly))
-    return Outlook([x for x in out if abs(x.amount) >= 0.005], without)
-
-
-def next_year(ledger: Ledger, recurring: list[dict], taxes: list[dict], prop: str | None = None,
-              overrides: Mapping[tuple[str, str, str], float] | None = None) -> float | None:
-    """Сборът на forecast(); None, ако не може да се прецени."""
-    ahead = forecast(ledger, recurring, taxes, prop, overrides)
-    return ahead and ahead.amount
 
 
 @dataclass

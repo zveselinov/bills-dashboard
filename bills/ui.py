@@ -36,8 +36,10 @@ KEPT = 3         # толкова версии на данните стоят в
 
 
 def is_phone() -> bool:
-    """На тесен екран графиките показват по-малко месеци под оста."""
-    return "Mobile" in (st.context.headers.get("User-Agent") or "")
+    """На тесен екран графиките показват по-малко месеци под оста. Пита се десетки пъти на страница, затова се помни."""
+    if "on_phone" not in st.session_state:
+        st.session_state["on_phone"] = "Mobile" in (st.context.headers.get("User-Agent") or "")
+    return st.session_state["on_phone"]
 
 
 def line(key: str, wrap: bool = False):
@@ -138,7 +140,9 @@ def has_pdf(doc: dict) -> bool:
     return folder().online and bool(doc["stored_path"]) and doc["number"] not in folder().lost
 
 
-@st.cache_data(show_spinner=False, max_entries=KEPT)
+# Книгата и фактурите са едни и същи обекти за всички отворени страници, а не копия: само се четат
+
+@st.cache_resource(show_spinner=False, max_entries=KEPT)
 def _documents(revision: Revision) -> list[dict]:
     return store().documents()
 
@@ -147,7 +151,20 @@ def documents() -> list[dict]:
     return _documents(store().revision())
 
 
-@st.cache_data(show_spinner="Чета Excel архива…", max_entries=KEPT)
+@st.cache_resource(show_spinner=False, max_entries=KEPT)
+def _measured(revision: Revision) -> dict:
+    return {}
+
+
+def measured(count: Callable, *args):
+    """count(фактурите, ...) от usage и insights. До следващата фактура отговорът е същият и не се смята пак."""
+    known, asked = _measured(store().revision()), (count.__name__, *args)
+    if asked not in known:
+        known[asked] = count(documents(), *args)
+    return known[asked]
+
+
+@st.cache_resource(show_spinner="Чета Excel архива…", max_entries=KEPT)
 def _excel(key: tuple) -> tuple[pd.DataFrame, list[str]]:
     return legacy_excel.load()
 
@@ -160,11 +177,11 @@ def excel_enabled() -> bool:
     return store().get_meta("use_excel", "1") == "1"
 
 
-@st.cache_data(show_spinner=False, max_entries=KEPT)
+@st.cache_resource(show_spinner=False, max_entries=KEPT)
 def _ledger(revision: Revision, excel_key: tuple, today: date) -> ledger.Ledger:
     s = store()
     return ledger.build(
-        s.documents(), s.recurring(), s.overrides(), s.taxes(), s.expenses(),
+        _documents(revision), s.recurring(), s.overrides(), s.taxes(), s.expenses(),
         excel=excel()[0] if excel_key else None, today=today, agreements=s.contracts())
 
 
@@ -184,12 +201,12 @@ def payments_of(service: str, prop: str, overrides: payments.Overrides | None = 
         excel()[0] if excel_enabled() else None, s.contracts(), get_ledger().starts.get(prop, ""), date.today())
 
 
-@st.cache_data(show_spinner=False, max_entries=KEPT)
+@st.cache_resource(show_spinner=False, max_entries=KEPT)
 def _missing(revision: Revision, excel_key: tuple, today: date) -> dict[ledger.Pair, dict[str, gaps.Gap]]:
     return gaps.find(_ledger(revision, excel_key, today), _documents(revision), today)
 
 
-@st.cache_data(show_spinner=False, max_entries=KEPT)
+@st.cache_resource(show_spinner=False, max_entries=KEPT)
 def _spikes(revision: Revision) -> list[insights.Spike]:
     return [spike for prop in store().properties() for spike in insights.spikes(_documents(revision), prop)]
 
@@ -380,11 +397,13 @@ def service_name(service: str) -> str:
     return SERVICES.get(service, service)
 
 
-def chart_card(title: str, fig, data: pd.DataFrame, name: str, caption: str | None = None, alt: str = "",
-               on_month: Callable[[str], None] | None = None, months: list[str] | None = None,
+def chart_card(title: str, fig: Callable, data: Callable[[], pd.DataFrame], name: str, caption: str | None = None,
+               alt: str = "", on_month: Callable[[str], None] | None = None, months: list[str] | None = None,
                digits: int | dict[str, int] = 2, lead: str = "", aside: Callable[[], None] | None = None,
                wide: bool = False, card=None) -> None:
-    """Всяка графика има и таблица със същите числа. on_month(месец) се вика при клик върху колоната му.
+    """Всяка графика има и таблица със същите числа. От fig() и data() се вика само това, което се гледа.
+
+    on_month(месец) се вика при клик върху колоната му.
 
     lead: HTML над графиката. aside(): нещо към нея, вдясно в широка карта (wide) и отдолу в тясна.
     card: вече отворена карта, ако над графиката има и друго.
@@ -396,9 +415,9 @@ def chart_card(title: str, fig, data: pd.DataFrame, name: str, caption: str | No
 
     def draw() -> None:
         if view == "Таблица":
-            _table(data, name, digits)
+            _table(data(), name, digits)
         else:
-            _plot(fig, name, alt or title, on_month, months)
+            _plot(fig(), name, alt or title, on_month, months)
 
     with card:
         if lead:
@@ -438,11 +457,24 @@ def _plot(fig, name: str, alt: str, on_month: Callable[[str], None] | None, mont
             st.session_state[f"clicks_{name}"] += 1
             st.session_state[f"month_{name}"] = months[points[0]["point_index"]]
 
+    if is_phone():  # с пръст Plotly избира предишния докоснат месец, а не този: там остава само подсказката
+        on_month = None
     with st.container(key=f"{'pick' if on_month else 'plot'}_{name}"):
         st.plotly_chart(fig, theme=None, key=key, alt=alt, on_select=picked if on_month else "ignore",
                         selection_mode="points", config={"displayModeBar": False, "scrollZoom": False})
     if month := st.session_state.pop(f"month_{name}", None):
         on_month(month)
+
+
+def by_service(amounts: dict[str, dict[str, float]]) -> pd.DataFrame:
+    """Таблицата към графиката по месеци, със сбор за периода най-отдолу. amounts: месец -> услуга -> €."""
+    present = [s for s in SERVICES if any(s in services for services in amounts.values())]
+    data = pd.DataFrame([[services.get(s) for s in present] for services in amounts.values()], dtype=float,
+                        columns=[SERVICES[s] for s in present], index=pd.Index(map(mm.label, amounts), name="Месец"))
+    data["Общо"] = data.sum(axis=1)
+    if len(data) > 1:
+        data.loc["Общо"] = data.sum()
+    return data
 
 
 # ---------- филтри и общи съобщения ----------
@@ -477,7 +509,8 @@ def choose_apartment() -> str | None:
 
 def choose_services(book: ledger.Ledger) -> ledger.Ledger:
     """Книгата само с избраните разходи."""
-    present = {SERVICES[s]: s for s in SERVICES if s in set(book.rows["service"])}
+    found = set(book.rows["service"])
+    present = {SERVICES[s]: s for s in SERVICES if s in found}
     chosen = st.multiselect("Разходи", list(present), placeholder="Всички разходи", key="services", bind="query-params",
                             label_visibility="collapsed", width=220)
     return book.only([present[name] for name in chosen]) if chosen else book
@@ -488,7 +521,7 @@ class Period:
     """Избраният период."""
     choice: str
     months: list[str]  # на графиката, заедно с последния месец, дори да е само започнат
-    whole: list[str]   # за сбор и средно: „12 месеца“ са последните, за които са дошли сметките
+    whole: list[str]   # без него: „12 месеца“ са последните, за които са дошли сметките
 
     def ending(self, last: str) -> list[str]:
         """„12 месеца“ до избран месец: всяка услуга си има последна фактура."""
@@ -555,24 +588,17 @@ def missing_text(items: list[gaps.Gap], prop: str | None = None) -> list[str]:
     return out
 
 
-def notices(book: ledger.Ledger, period: Period, prop: str | None) -> None:
-    """Под сборовете: какво още не е в тях и кое е прието. Мълчи, ако всичко е наред."""
-    names, starts, months, told = store().properties(), get_ledger().starts, period.whole, []
-    if begun := [m for m in period.months if m > months[-1]]:
-        told.append(f"{mm.ranges(begun).capitalize()} още не е пълен и не е в сборовете.")
-    absent = without_invoice(book, months, prop)
-    for word, awaited in (("Липсва фактура", False), ("Още се чака", True)):
-        if mine := [g for g in absent if g.awaited == awaited]:
-            told.append(f"{word}: {'; '.join(missing_text(mine, prop))}.")
-    if any(not book.is_complete(m, prop) for m in months):
-        told.append("Непълните месеци не влизат в средното.")
+def notices(book: ledger.Ledger, months: list[str], prop: str | None) -> None:
+    """Под графиката: коя фактура липсва и кои суми са приети, а не въведени. Мълчи, ако всичко е наред."""
+    names, starts, told = store().properties(), get_ledger().starts, []
+    if absent := missing_invoices(book, months, prop):
+        told.append(f"Липсва фактура: {'; '.join(missing_text(absent, prop))}.")
     if late := sorted(book.late_services(months, prop).items(), key=lambda kv: kv[1]):
         since = "; ".join(f"{pair_name(*pair, names, prop)} от {mm.label(start, full=True)}" for pair, start in late)
-        told.append(f"Фактурите започват по-късно: {since}. По-ранните месеци не влизат в средното.")
+        told.append(f"Фактурите започват по-късно: {since}.")
 
-    rows = book.select(prop, months)
-    early = rows[(rows["source"] == "assumed") & (rows["service"] != "tax")]
-    accepted, until = set(early["service"]), [*early["month"]]
+    early = [(s, m) for p, s, m in book.assumed if m in months and s != "tax" and prop in (None, p)]
+    accepted, until = {s for s, _ in early}, [m for _, m in early]
     years = {int(m[:4]) for m in months} if "tax" in book.services else ()
     taxed = {(y, known) for y in years for item in store().taxes() if prop in (None, item["property"])
              and (known := ledger.tax_year(item, y, starts.get(item["property"], ""))) not in (None, y)}
@@ -581,7 +607,8 @@ def notices(book: ledger.Ledger, period: Period, prop: str | None) -> None:
         until.append(min(f"{max(before)}-12", months[-1]))
     if accepted:
         mine = [service_name(s).lower() for s in SERVICES if s in accepted]
-        told.append(f"До {mm.label(max(until), full=True)} {listed(mine)} са по първата въведена сума.")
+        told.append(f"До {mm.label(max(until), full=True)} няма въведена сума за {listed(mine)}: приета е първата след "
+                    "това.")
     if after := sorted((y, known) for y, known in taxed if known < y):
         years = listed(list(dict.fromkeys(str(y) for y, _ in after)))
         told.append(f"Данъците за {years} още не са въведени и са колкото за {after[0][1]}.")

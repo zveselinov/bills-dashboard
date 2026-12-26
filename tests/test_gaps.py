@@ -45,6 +45,12 @@ def test_two_missing_in_a_row_share_the_difference(store, load, water):
     load(water["2024-06"], water["2024-09"])
     gap = found(store)[("lyulin", "water")]
     assert set(gap) == {"2024-07", "2024-08"} and sum(g.qty for g in gap.values()) == pytest.approx(17)
+    # 63 дни без фактура: поравно, а не според това колко от тях са в календарния месец
+    assert [g.period for g in gap.values()] == [(D(2024, 6, 19), D(2024, 7, 20)), (D(2024, 7, 21), D(2024, 8, 20))]
+    assert gap["2024-07"].qty == pytest.approx(17 * 32 / 63) and gap["2024-08"].qty == pytest.approx(17 * 31 / 63)
+    by_hand = [{"month": "2024-07", "service": "water", "property": "lyulin", "label": "", "amount": 17.0}]
+    (left,) = found(store, expenses=by_hand)[("lyulin", "water")].values()  # едната е вписана на ръка
+    assert left == gap["2024-08"]
 
 
 def test_total_written_for_several_months_is_split_between_them(store, load, water, monkeypatch):

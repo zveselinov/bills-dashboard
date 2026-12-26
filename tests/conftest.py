@@ -19,9 +19,11 @@ os.environ["INVOICES_DIR"] = tempfile.mkdtemp(prefix="bills-test-invoices-")
 ROOT = Path(__file__).resolve().parent.parent
 sys.path[:0] = [str(ROOT), str(ROOT / "tests")]
 
-from bills import config, ingest  # noqa: E402
+from bills import charts, config, ingest  # noqa: E402
 from bills.pdf import parse_text  # noqa: E402
 from bills.store import Store  # noqa: E402
+
+charts.CHECKED = True
 
 
 @pytest.fixture

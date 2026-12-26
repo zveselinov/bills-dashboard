@@ -1,4 +1,5 @@
 """Всяка страница се отваря: с празна база, само с постоянни разходи и с фактури."""
+import copy
 import io
 import json
 import os
@@ -172,10 +173,48 @@ def test_choice_of_flat_follows_to_the_next_page(with_invoices):
         "apartment": "Люлин", "period": "2026"}
 
 
+def specs(app: AppTest) -> list[dict]:
+    return [json.loads(c.proto.spec) for c in app.get("plotly_chart")]
+
+
+def test_months_card_has_only_the_months(with_invoices):
+    """Без „Общо“, „Средно на месец“, „Средно с …“ и „За година напред“: четири сбора един до друг само объркват."""
+    app = open_page(PAGES[0])
+    card = cards(app)["Разход по месеци"]
+    assert "b-stats" not in card and "Средно" not in card and "напред" not in card and "Общо" not in card
+    assert "средно" not in captions(app).lower() and "сборове" not in captions(app)
+    assert not [b for b in app.button if "сметнато" in b.label]
+    chart = specs(app)[0]
+    assert "средно" not in json.dumps(chart, ensure_ascii=False) and not any(
+        s.get("yref") == "y" for s in chart["layout"].get("shapes", ()))  # и без хоризонтална линия
+    book = ui.get_ledger()
+    shown = {n["x"]: n["text"] for n in chart["layout"]["annotations"] if n["text"].startswith("<b>")}
+    assert shown == {mm.label(m, full=True): f"<b>{ui.num(book.total(m), 0)}</b>"
+                     for m in book.last_year() if m != "2026-02"}  # там липсва фактура
+
+
+def test_on_a_phone_a_touch_only_tells(with_invoices, monkeypatch):
+    """С пръст Plotly подава предишния докоснат месец. Прозорецът на чужд месец е по-лош от никакъв."""
+    def clickable(app: AppTest) -> list[bool]:
+        return [bool(c.proto.selection_mode) for c in app.get("plotly_chart")]
+
+    assert clickable(open_page(PAGES[0])) == [True, False] and clickable(open_page("views/apartments.py")) == [True, True]
+    monkeypatch.setattr(ui, "is_phone", lambda: True)
+    app = open_page(PAGES[0])
+    assert not any(clickable(app) + clickable(open_page("views/apartments.py")))
+    assert "Докосни месец" in {c.label: c.caption_text for c in app.get("card")}["Разход по месеци"]
+
+
+def test_table_ends_with_the_total():
+    table = ui.by_service({"2026-10": {"water": 10.0, "phone": 5.0}, "2026-11": {"electricity": 20.0, "phone": 5.0}})
+    assert list(table) == ["Ток", "Вода", "Телефон", "Общо"] and list(table.index) == ["окт 26", "ное 26", "Общо"]
+    assert table.loc["Общо"].tolist() == [20.0, 10.0, 10.0, 40.0] and table.isna().sum().sum() == 2
+    assert list(ui.by_service({"2026-10": {"water": 10.0}}).index) == ["окт 26"]  # един месец няма какво да се събира
+
+
 def test_new_flat_is_not_mistaken_for_a_price_rise(with_invoices):
     app = open_page(PAGES[0])
-    shown = cards(app)["Разход по месеци"]
-    assert "<small>от 12 пълни месеца" in shown and "Средно с Овча купел<b>" in shown and "от окт 26 насам" in shown
+    assert "+ Овча купел" in json.dumps(specs(app)[0], ensure_ascii=False)
     app.button(key="month_back").click().run()  # октомври: месецът, в който идва
     assert app.title[0].value == "Октомври 2026" and "повече от септември. От този месец е и Овча купел:" in html(app)
 
@@ -220,14 +259,13 @@ def test_months_are_browsed_with_the_arrows(with_invoices):
 
 
 def test_month_that_is_still_filling_up(with_invoices):
-    """Дошла е само водата за декември: горе остава ноември, сборовете също, а с „›“ се вижда какво има дотук."""
-    was = cards(open_page(PAGES[0]))["Разход по месеци"].split("За година напред")[0]
+    """Дошла е само водата за декември: горе остава ноември, а с „›“ се вижда какво има дотук."""
     ingest.ingest_many(Store(), [("вода.pdf", NEXT_WATER.encode())])
     app = open_page(PAGES[0])
     assert app.title[0].value == "Ноември 2026"
     assert "За декември още се чакат" in captions(app)
-    assert "Декември 2026 още не е пълен и не е в сборовете." in captions(app)
-    assert cards(app)["Разход по месеци"].split("За година напред")[0] == was
+    (note,) = [n for n in specs(app)[0]["layout"]["annotations"] if "чакат се" in n["text"]]
+    assert (note["x"], note["text"]) == ("декември 2026", "чакат се 3 фактури")
     app.button(key="month_next").click().run()
     assert app.title[0].value == "Декември 2026" and "Още се чакат" in captions(app)
     assert "повече от" not in html(app) and "по-малко от" not in html(app)  # няма с какво да се сравни
@@ -239,23 +277,6 @@ def test_newest_month_says_when_the_next_bill_comes(with_invoices):
                         ("2027-01-20T12:00:00+00:00", "За декември още няма нито една.")):
         with time_machine.travel(today):
             assert f"Последният месец с всички сметки. {text}" in captions(open_page(PAGES[0]))
-
-
-def test_every_total_can_be_checked(with_invoices):
-    """„Как е сметнато“: числата в прозореца са същите като на картата, а редовете се събират до прогнозата."""
-    app = open_page(PAGES[0])
-    card = cards(app)["Разход по месеци"]
-    app.button(key="explain").click().run()
-    assert not app.exception
-    window = " ".join(h.proto.body for h in app.get("html")).replace(ui.NBSP, " ").split("<b>Общо</b>")[-1]
-    amounts = [ui.parse_amount(x) for x in re.findall(r"<td>(?:<b>)?([\d ]+,\d\d) €", window)]
-    assert sum(amounts[:-1]) == pytest.approx(amounts[-1], abs=0.05)
-    ahead = re.search(r"За година напред<b>([\d ]+) €</b>", card)[1]
-    assert round(amounts[-1]) == ui.parse_amount(ahead)
-    assert " : 12 месеца" in window and "12 × 10,00 €" in window and "преизчислено за 12" in window
-    app = open_page(PAGES[0], period="2025")
-    app.button(key="explain").click().run()
-    assert not app.exception and "преизчислено" not in html(app)  # прогнозата не е за минала година
 
 
 @pytest.mark.parametrize("apartment", [None, "lyulin", "ovcha_kupel"])
@@ -293,6 +314,12 @@ def open_month(month: str) -> AppTest:
     app = AppTest.from_file(APP, default_timeout=30)
     app.session_state["month_monthly"] = month
     return app.run()
+
+
+def test_missing_invoice_says_for_which_days_it_is(with_invoices):
+    """По дните се намира в сайта на доставчика."""
+    shown = cards(open_page(PAGES[0]))["Иска внимание"]
+    assert "липсва фактура за 01.02 – 28.02.2026, 6 m³ по водомер, около 12,60 €" in shown
 
 
 def test_missing_amount_is_written_from_its_row(with_invoices):
@@ -1207,3 +1234,43 @@ def test_fixed_costs_lead_to_the_page_where_they_are_edited(with_invoices):
     assert "Интернет 100 Mbps" in shown and "Данъци" in shown and "Жилище" not in shown
     app.button(key="open_lyulin_tax").click().run()
     assert not app.exception and app.title[0].value == "Данъци"
+
+
+# ---------- апартаменти ----------
+
+def test_year_is_told_only_from_twelve_months(with_invoices):
+    """Два месеца по дванайсет не са година: през тях може да е било студено."""
+    told = {c.label: c.caption_text.replace(ui.NBSP, " ") for c in open_page("views/apartments.py").get("card")}
+    assert re.fullmatch(r"Средно [\d ]+ € на месец, [\d ]+ € на година", told["Люлин"])
+    assert re.fullmatch(r"Средно [\d ]+ € на месец \(по 2 месеца\)", told["Овча купел"])
+
+
+# ---------- общите данни ----------
+
+def test_pages_only_read_the_shared_data(with_invoices):
+    """Книгата и фактурите са едни и същи обекти за всички отворени страници. Никоя не бива да ги променя."""
+    def state() -> tuple:
+        book = ui.get_ledger()
+        sums = {m: (book.total(m), book.bills(m), book.by_service(m, "lyulin")) for m in book.months}
+        return copy.deepcopy((ui.documents(), book.rows.to_dict("list"), book.months, book.covered, book.missing,
+                              book.starts, book.typical, sums, book.assumed, ui._measured(Store().revision())))
+
+    for page in PAGES:  # с помощта на първото минаване се попълва и запомненото за потреблението
+        open_page(page, period="Всичко")
+    before = state()
+    for page in PAGES:
+        for apartment in ("Всички", "Люлин", "Овча купел"):
+            open_page(page, apartment=apartment, period="Всичко")
+        open_page(page, period="2026")
+    for month in ("2026-02", "2026-11"):
+        open_month(month)
+    after = state()
+    assert all(after[-1][key] == value for key, value in before[-1].items())
+    assert repr(after[:-1]) == repr(before[:-1])
+
+
+def test_new_invoice_changes_what_is_remembered(with_invoices):
+    app = open_page("views/usage.py", apartment="Люлин")
+    assert "Ноември 2026<b>6 m³</b>" in cards(app)["По месеци, m³"]
+    ingest.ingest_many(Store(), [("вода.pdf", NEXT_WATER.encode())])
+    assert "Декември 2026<b>7 m³</b>" in cards(open_page("views/usage.py", apartment="Люлин"))["По месеци, m³"]

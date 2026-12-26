@@ -5,21 +5,21 @@ import calendar
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import date, timedelta
-from itertools import pairwise
 from statistics import mean, median
 
 from . import months as mm
-from . import prices, water
+from . import periods, prices, water
 from .config import METERED, PROVIDERS, UNITS
 from .ledger import ACTIVE_MONTHS, Ledger, Pair
 from .pdf import INVOICE
+from .periods import DAY, Months, Period
 
 USUAL_DELAY = 3    # датата е приблизителна: до толкова дни след нея е излязла почти всяка фактура
 GRACE_DAYS = 7     # толкова може да закъснее фактура, преди да се смята за липсваща
 UNDATED_GRACE = 15  # същото за парното: датата му е последният ден на месеца, а излиза по-късно
 RECENT = 6         # от колко последни фактури се съди кога идва следващата
 
-Hole = tuple[date, date]
+Hole = tuple[dict, dict, Months]  # виж periods.holes()
 
 
 @dataclass(frozen=True)
@@ -30,7 +30,7 @@ class Gap:
     month: str
     amount: float | None  # € с ДДС; None: няма по какво да се прецени
     qty: float | None     # по водомер или електромер; None: сумата е само обичайната
-    period: Hole | None = None
+    period: Period | None = None  # за кои дни е, съдено по съседните фактури
     awaited: bool = False  # още не ѝ е дошло времето: чака се, а не липсва
 
     @property
@@ -59,34 +59,32 @@ def find(book: Ledger, docs: list[dict], today: date) -> dict[Pair, dict[str, Ga
     waiting = {(e.property, e.service, e.month) for e in expected(book, docs, today) if not e.late}
     out: dict[Pair, dict[str, Gap]] = {}
     for pair, months in book.gaps().items():
-        exact = _by_meter(pair, docs, months)
-        out[pair] = {m: exact.get(m) or Gap(*pair, m, _usual(book, pair, m), None, awaited=(*pair, m) in waiting)
+        mine = [d for d in docs if (d["property"], PROVIDERS[d["provider"]][0]) == pair]
+        holes = periods.holes(mine) if pair[1] != "heating" else []  # парното е за цял месец, дните му са ясни
+        days, exact = {m: piece for *_, between in holes for m, piece in between.items()}, _by_meter(pair[1], mine, holes)
+        out[pair] = {m: Gap(*pair, m, *exact.get(m, (_usual(book, pair, m), None)), days.get(m), (*pair, m) in waiting)
                      for m in months}
     return out
 
 
 # ---------- точната сума, от показанията около дупката ----------
 
-def _by_meter(pair: Pair, docs: list[dict], months: list[str]) -> dict[str, Gap]:
-    mine = sorted((d for d in docs if d["property"] == pair[0] and PROVIDERS[d["provider"]][0] == pair[1]),
-                  key=lambda d: (d["period_start"], d["period_end"]))
-    holes = [(a, b) for a, b in pairwise(mine) if (b["period_start"] - a["period_end"]).days > 1]
-    measure = {"water": _water, "electricity": _electricity}.get(pair[1])
-    out: dict[str, Gap] = {}
-    for before, after in holes if measure else []:
-        found = measure(before, after, mine, holes)
-        if found is None:
+def _by_meter(service: str, mine: list[dict], holes: list[Hole]) -> dict[str, tuple[float, float]]:
+    """месец -> (€, количество) за местата, на които показанията от двете страни стигат."""
+    measure = {"water": _water, "electricity": _electricity}.get(service)
+    out: dict[str, tuple[float, float]] = {}
+    for before, after, between in holes if measure else ():
+        if (found := measure(before, after, mine, holes)) is None:
             continue
-        period = _hole(before, after)
-        shares = {m: s for m, s in mm.spread(*period).items() if m in months}
-        for m, share in shares.items():
-            part = share / sum(shares.values())
-            out[m] = Gap(*pair, m, found[1] * part, found[0] * part, period)
+        whole = sum(mm.days(*piece) for piece in between.values())
+        for m, piece in between.items():
+            part = mm.days(*piece) / whole
+            out[m] = found[1] * part, found[0] * part
     return out
 
 
-def _hole(before: dict, after: dict) -> Hole:
-    return before["period_end"] + timedelta(days=1), after["period_start"] - timedelta(days=1)
+def _days(before: dict, after: dict) -> Period:
+    return before["period_end"] + DAY, after["period_start"] - DAY
 
 
 def _electricity(before: dict, after: dict, *_) -> tuple[float, float] | None:
@@ -108,12 +106,12 @@ def _electricity(before: dict, after: dict, *_) -> tuple[float, float] | None:
     return day + night, day * by_day + night * by_night
 
 
-def _water(before: dict, after: dict, mine: list[dict], holes: list[tuple[dict, dict]]) -> tuple[float, float] | None:
+def _water(before: dict, after: dict, mine: list[dict], holes: list[Hole]) -> tuple[float, float] | None:
     """Между два истински отчета сборът на фактурите е точно разликата по водомер. Каквото не стига, липсва.
 
     Затова работи и когато съседните фактури са по изчислен отчет: следващата изравнителна знае истината.
     """
-    period = _hole(before, after)
+    period = _days(before, after)
     readings = water.real_readings(mine)
     if not readings:
         return None
@@ -126,7 +124,7 @@ def _water(before: dict, after: dict, mine: list[dict], holes: list[tuple[dict, 
     used = sum(v[end] - v[start] for v in readings.values())
     billed = sum(d["consumption"] - d["details"]["share_m3"]
                  for d in mine if d["period_start"] > start and d["period_end"] <= end)
-    empty = [h for h in (_hole(a, b) for a, b in holes) if h[0] > start and h[1] <= end]
+    empty = [h for h in (_days(a, b) for a, b, _ in holes) if h[0] > start and h[1] <= end]
     m3 = (used - billed) * mm.days(*period) / sum(mm.days(*h) for h in empty) if empty else -1.0
     rates = [prices.gross(d, sum(d["details"]["prices"].values())) for d in (before, after) if d["details"]["prices"]]
     if m3 < 0 or not rates:
@@ -172,14 +170,14 @@ def expected(book: Ledger, docs: list[dict], today: date) -> list[Expected]:
     out = []
     for pair, mine in regular.items():
         mine.sort(key=lambda d: d["period_end"])
-        end = mine[-1]["period_end"]
+        end, month = mine[-1]["period_end"], max(mine[-1]["months"])
         if mm.of(end) < mm.add(mm.of(today), -2 * ACTIVE_MONTHS):  # партидата е закрита
             continue
         lag = timedelta(days=round(median((d["issue_date"] - d["period_end"]).days for d in mine[-RECENT:])))
         grace = timedelta(days=GRACE_DAYS if lag else UNDATED_GRACE)
         while True:
-            end = _month_later(end)
-            month, about = mm.of(end - timedelta(days=10)), end + lag
+            end, month = _month_later(end), mm.add(month, 1)
+            about = end + lag
             late = today > about + grace
             if absent := month not in book.covered.get(pair, ()):
                 usually = today >= about + timedelta(days=USUAL_DELAY)

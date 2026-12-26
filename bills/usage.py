@@ -3,12 +3,11 @@ from __future__ import annotations
 
 from collections import defaultdict
 from collections.abc import Collection, Iterable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from datetime import date
-from itertools import pairwise
 
 from . import months as mm
-from . import prices, water
+from . import periods, prices, water
 from .config import PROVIDERS
 from .ledger import annual_by_month
 from .pdf import ANNUAL, INVOICE
@@ -51,12 +50,20 @@ class Heating:
     fees: Series = field(default_factory=lambda: defaultdict(float))       # дялово разпределение
 
 
+def _done[T](out: T) -> T:
+    """Готовото е с обикновени речници: страниците си го делят и въпрос за липсващ месец не бива да го добавя."""
+    for f in fields(out):
+        if isinstance(value := getattr(out, f.name), defaultdict):
+            setattr(out, f.name, dict(value))
+    return out
+
+
 def _of(docs: Iterable[dict], service: str, prop: str) -> list[dict]:
     return water.ordered(d for d in docs if d["provider"] == PROVIDER_OF[service] and d["property"] == prop)
 
 
 def _within(docs: list[dict], months: Collection[str]) -> list[dict]:
-    return [d for d in docs if set(mm.pieces(d["period_start"], d["period_end"])) & set(months)]
+    return [d for d in docs if d["months"].keys() & set(months)]
 
 
 # ---------- ток ----------
@@ -64,13 +71,12 @@ def _within(docs: list[dict], months: Collection[str]) -> list[dict]:
 def electricity(docs: list[dict], prop: str) -> Electricity:
     out = Electricity()
     for d in _of(docs, "electricity", prop):
-        whole = mm.days(d["period_start"], d["period_end"])
-        for month, piece in mm.pieces(d["period_start"], d["period_end"]).items():
-            days = mm.days(*piece)
-            out.days[month] += days
-            out.day[month] += d["details"]["day_kwh"] * days / whole
-            out.night[month] += d["details"]["night_kwh"] * days / whole
-    return out
+        for month, piece in d["months"].items():
+            share = periods.share(d, month)
+            out.days[month] += mm.days(*piece)
+            out.day[month] += d["details"]["day_kwh"] * share
+            out.night[month] += d["details"]["night_kwh"] * share
+    return _done(out)
 
 
 # ---------- вода ----------
@@ -85,8 +91,8 @@ def water_months(docs: list[dict], prop: str) -> Water:
     out, mine, hot = Water(), _of(docs, "water", prop), hot_meter(docs, prop)
     flow = water.Flow(mine)
     for d in mine:
-        for month, piece in mm.pieces(d["period_start"], d["period_end"]).items():
-            meters, share = water.meters_of(d), mm.days(*piece) / mm.days(d["period_start"], d["period_end"])
+        for month, piece in d["months"].items():
+            meters, share = water.meters_of(d), periods.share(d, month)
             real = flow.between(meters, *piece) if meters else None
             if real is not None:
                 out.known_on[month] = flow.known_on[piece[1]]
@@ -100,12 +106,11 @@ def water_months(docs: list[dict], prop: str) -> Water:
             if hot:
                 out.hot[month] += warm
             out.days[month] += mm.days(*piece)
-    for before, after in pairwise(mine):
-        hole = before["period_end"] + water.DAY, after["period_start"] - water.DAY
-        for month, piece in mm.pieces(*hole).items() if hole[0] <= hole[1] else ():
+    for _, after, between in periods.holes(mine):
+        for month, piece in between.items():
             if (real := flow.between(water.meters_of(after), *piece)) is not None:
-                out.missing[month] = out.missing.get(month, 0.0) + real
-    return out
+                out.missing[month] = real
+    return _done(out)
 
 
 def monthly(docs: list[dict], service: str, prop: str) -> Series:
@@ -167,7 +172,7 @@ def heating(docs: list[dict], prop: str) -> Heating:
             for c in det["credited"]:
                 out.billed[c["month"]] += c["amount"] * rate
             continue
-        shares = mm.spread(d["period_start"], d["period_end"])
+        shares = {month: periods.share(d, month) for month in d["months"]}
         if d["number"] in credited:  # от сторнираната прогнозна фактура остава само таксата
             for month, share in shares.items():
                 out.fees[month] += (d["total"] - credited[d["number"]]) * rate * share
@@ -181,7 +186,7 @@ def heating(docs: list[dict], prop: str) -> Heating:
             out.hot_water_cost[month] += share * hot * price
             out.heating_cost[month] += share * rooms * price
             out.fees[month] += share * (d["total_eur"] - (hot + rooms) * price)
-    return out
+    return _done(out)
 
 
 @dataclass(frozen=True)
@@ -212,7 +217,7 @@ def price_months(docs: list[dict], service: str, props: Collection[str]) -> dict
             if d["doc_type"] == ANNUAL or not d["consumption"]:
                 continue
             for part, price in prices.of(d).items():
-                for month in mm.pieces(d["period_start"], d["period_end"]):
+                for month in d["months"]:
                     best[part, month] = max(best.get((part, month), (0.0, 0.0)), (abs(d["consumption"]), price))
     out: dict[str, Series] = {}
     for (part, month), (_, price) in sorted(best.items()):
@@ -265,7 +270,7 @@ def readings(docs: list[dict], service: str, prop: str) -> dict[str, Series]:
     out: dict[str, Series] = {}
     hot = hot_meter(docs, prop) if service == "water" else None
     for d in _of(docs, service, prop):
-        month = max(mm.pieces(d["period_start"], d["period_end"]))
+        month = max(d["months"])
         if service == "water":
             known = {_dial(m["meter"], hot): m["to_value"] for m in d["details"]["meters"] if m["to_kind"] == "real"}
         else:

@@ -5,13 +5,12 @@ from collections import Counter
 from collections.abc import Collection
 from datetime import date
 from html import escape
-from itertools import groupby
 
 import streamlit as st
 
-from . import contracts, forms, gaps, insights, library, payments, prices, theme, ui, usage
+from . import contracts, forms, gaps, insights, library, payments, theme, ui, usage
 from . import months as mm
-from .config import COMMON, DOC_TYPES, PROVIDERS, SERVICES, UNITS
+from .config import COMMON, DOC_TYPES, PROVIDERS, SERVICES
 from .ledger import Ledger, monthly_amount
 from .pdf import ANNUAL, INVOICE
 from .ui import eur, num
@@ -23,17 +22,21 @@ SOURCE = {"fixed": "редовна цена", "manual": "въведено на �
 
 
 def missing_rows(items: list[gaps.Gap], where: str, limit: int = 6, about: str = "") -> None:
-    """Липсващите фактури с очакваната сума. Сумата може да се впише направо от реда. about: какво да пише под името."""
+    """Липсващите фактури: за кои дни са и колко се очаква. Сумата може да се впише направо от реда.
+
+    about: какво да пише под името.
+    """
     names = ui.store().properties()
     t = theme.tokens()
     runs = gaps.grouped(items)
     for run in runs[:limit]:
         g = run[0]
         key = f"{where}_{g.service}_{g.property}_{g.month}"
-        period = mm.ranges([x.month for x in run])
+        days = f"за {ui.period(g.period[0], run[-1].period[1])}" if g.period and run[-1].period else ""
+        told = [f"{about} {days}".strip(), ui.estimate(run) or "сумата не е ясна"]
         row = ui.line(key)
-        row.html(f"{ui.key(t, g.service)}{escape(ui.pair_name(g.property, g.service, names))}, {period}<br>"
-                 f"<small class='b-muted'>{f'{about}, ' if about else ''}{ui.estimate(run) or 'сумата не е ясна'}</small>",
+        row.html(f"{ui.key(t, g.service)}{escape(ui.pair_name(g.property, g.service, names))}, "
+                 f"{mm.ranges([x.month for x in run])}<br><small class='b-muted'>{', '.join(filter(None, told))}</small>",
                  width="stretch")
         with row.popover("Впиши", help="Впиши сумата, ако фактурата я няма"):
             known = None not in [x.amount for x in run]
@@ -329,11 +332,9 @@ def operators_card() -> None:
             forms.edit_operator(name)
 
 
-# ---------- как е сметнато ----------
+# ---------- един месец отблизо ----------
 
 THE = {"electricity": "токът", "water": "водата", "heating": "парното"}
-PLACES = {"electricity": 4, "water": 2, "heating": 2}  # знаци след запетаята в цената за единица
-PART = {prices.DAY: " дневна", prices.NIGHT: " нощна", "": ""}
 
 
 def absent_text(items: list[gaps.Gap], prop: str | None = None) -> str:
@@ -348,74 +349,6 @@ def absent_text(items: list[gaps.Gap], prop: str | None = None) -> str:
     known = [g.amount for g in items]
     return text if None in known else f"{text}, около {eur(sum(known))}"
 
-
-def explain(book: Ledger, period: ui.Period, prop: str | None) -> None:
-    """Прозорец с аритметиката зад сборовете: всяко число може да се провери с калкулатор."""
-    ui.window("Как е сметнато", _explain, book, period, prop, width="medium")
-
-
-def _explain(book: Ledger, period: ui.Period, prop: str | None) -> None:
-    store, names, months = ui.store(), ui.store().properties(), period.whole
-    total, average = sum(book.total(m, prop) for m in months), insights.average(book, months, prop)
-
-    def fact(key: str, title: str, how: str, value: float) -> None:
-        row = ui.line(f"explain_{key}")
-        row.html(f"<b>{escape(title)}</b><br><small class='b-muted'>{how}</small>", width="stretch")
-        row.html(f"<div class='b-r b-strong'>{eur(value)}</div>", width="content")
-
-    def division(average: insights.Average) -> str:
-        whole = sum(book.total(m, prop) for m in average.months)
-        return f"{eur(whole)} : {ui.count(len(average.months), 'месец', 'месеца')}"
-
-    with st.container(gap=None):
-        fact("total", "Общо", f"Сборът на месеците от {mm.label(months[0], full=True)} до "
-             f"{mm.label(months[-1], full=True)}. Всяка фактура е в месеца, за който е, а прогнозните са изравнени по "
-             "реалния отчет след тях.", total)
-        left_out = "" if len(average.months) == len(months) else ". Влизат само месеците с всички сметки"
-        fact("average", "Средно на месец", division(average) + left_out, average.amount)
-        if prop is None and (joined := insights.since_new_flat(book, months)):
-            flats, together = joined
-            fact("joined", f"Средно с {ui.listed([names[p] for p in flats])}",
-                 f"{division(together)}, от {mm.label(together.months[0], full=True)} насам", together.amount)
-    if period.choice != ui.LAST_12:
-        return
-    ahead = insights.forecast(book, store.recurring(), store.taxes(), prop, store.overrides())
-    st.markdown("**За година напред**")
-    if ahead is None:
-        st.caption("Няма прогноза: за парното трябват сметките за 12 месеца.")
-        return
-    st.caption("Ток, вода и парно: колкото през последните 12 месеца, но по последната цена. Останалото е по въведените "
-               "цени, договори и данъци. Еднократните разходи не се повтарят.")
-    order = {s: i for i, s in enumerate(SERVICES)}
-    body = [[f"{ui.key(theme.tokens(), x.service)}{escape(ui.pair_name(x.property, x.service, names, prop))}"
-             f"{f', {names[COMMON].lower()}' if x.service == 'tax' and x.property == COMMON else ''}<br>"
-             f"<small class='b-muted' style='white-space:normal'>{_how(x)}</small>", eur(x.amount)]
-            for x in sorted(ahead.lines, key=lambda x: (order[x.service], list(names).index(x.property)))]
-    ui.html(ui.table(["", "за 12 месеца"], [*body, ["Общо", eur(ahead.amount)]], total=True))
-    if ahead.without:
-        st.caption(f"Без {without_heating(ahead, names)}: за него трябват сметките за 12 месеца.")
-
-
-def without_heating(ahead: insights.Outlook, names: dict[str, str]) -> str:
-    """„парното в Младост“"""
-    return f"{THE['heating']} в {ui.listed([names[p] for p in ahead.without])}"
-
-
-def _how(x: insights.Ahead) -> str:
-    """„60 m³ по 2,00 €“, „1 × 10,00 € и 11 × 12,00 €“"""
-    if x.monthly:
-        runs = [(len(list(same)), amount) for amount, same in groupby(x.monthly, key=lambda a: round(a, 2))]
-        if len(runs) == 1 and abs(12 * runs[0][1] - x.amount) >= 0.005:  # на месец не е точно в стотинки
-            return f"годишната сума, по {eur(runs[0][1])} на месец"
-        return ui.listed([f"{n} × {eur(amount)}" for n, amount in runs])
-    parts = [f"{ui.measure(p.qty, UNITS[x.service])}{PART[p.name]} по {eur(p.price, PLACES[x.service])}" for p in x.parts]
-    if abs(x.rest) >= 0.1:
-        parts.append(f"{eur(x.rest)} {'дялово разпределение' if x.service == 'heating' else 'закръгления'}")
-    text = ui.listed(parts)
-    return text if x.known == 12 else f"{text} за {ui.count(x.known, 'месец', 'месеца')}, преизчислено за 12"
-
-
-# ---------- един месец отблизо ----------
 
 def month_details(month: str, prop: str | None = None) -> None:
     """Прозорец с всичко зад сумата за един месец: редовете, фактурите, какво липсва."""
@@ -475,13 +408,13 @@ def _origin(service: str, part, docs: list[dict], month: str) -> str:
     texts = []
     for d in sorted(docs, key=lambda d: d["doc_type"] != ANNUAL):
         kind = "такса от" if reconciled and d["doc_type"] == INVOICE else DOC_TYPES[d["doc_type"]].lower()
-        share = d["doc_type"] == ANNUAL or len(mm.spread(d["period_start"], d["period_end"])) > 1
+        share = len(d["months"]) > 1
         texts.append(f"{'част от ' if share else ''}{kind} № {d['number']}")
     return ", ".join(texts)
 
 
 def _is_for(d: dict, month: str) -> bool:
-    return month in mm.pieces(d["period_start"], d["period_end"])
+    return month in d["months"]
 
 
 def _settled(docs: list[dict], month: str) -> str:

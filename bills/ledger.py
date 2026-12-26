@@ -20,7 +20,7 @@ from functools import cached_property
 
 import pandas as pd
 
-from . import contracts, prices, water
+from . import contracts, periods, prices, water
 from . import months as mm
 from .config import COMMON, METERED, PROVIDERS, SERVICES
 from .pdf import ANNUAL, INVOICE
@@ -91,9 +91,9 @@ class Ledger:
         return bills(month) == bills(other) and self.is_complete(month, prop) and self.is_complete(other, prop)
 
     def last_complete(self, prop: str | None = None, months: list[str] | None = None) -> str | None:
-        have = set(self.select(prop)["month"])
+        known = self.known(prop)
         for month in reversed(self.months if months is None else months):
-            if month in have and self.is_complete(month, prop):
+            if month in known and self.is_complete(month, prop):
                 return month
         return None
 
@@ -119,12 +119,32 @@ class Ledger:
                 if ms and prop in (None, pair[0]) and min(ms) > max(self.starts[pair[0]], months[0])
                 and self.starts[pair[0]] <= months[-1]}
 
+    def known(self, prop: str | None = None) -> set[str]:
+        """Месеците, за които има поне една сума."""
+        return {m for p, m in self._sums[0] if p == prop}
+
     def total(self, month: str, prop: str | None = None) -> float:
         return self._sums[0].get((prop, month), 0.0)
 
     def bills(self, month: str, prop: str | None = None) -> dict[Pair, float]:
         """Колко е всяка сметка за месеца."""
         return {pair: amount for pair, amount in self._by_bill.get(month, {}).items() if prop in (None, pair[0])}
+
+    def by_service(self, month: str, prop: str | None = None) -> dict[str, float]:
+        """услуга -> € за месеца, по реда на SERVICES."""
+        out: dict[str, float] = {}
+        for (_, service), amount in self.bills(month, prop).items():
+            out[service] = out.get(service, 0.0) + amount
+        return {s: out[s] for s in SERVICES if s in out}
+
+    # Търсенето в таблицата отнема по половин милисекунда, а една страница пита десетки пъти. Затова сборовете се правят
+    # веднъж и остават в самата книга
+
+    @cached_property
+    def assumed(self) -> set[tuple[str, str, str]]:
+        """(апартамент, услуга, месец) на приетите суми: не са въведени за месеца."""
+        rows = self.rows[self.rows["source"] == "assumed"]
+        return set(zip(rows["property"], rows["service"], rows["month"]))
 
     @cached_property
     def _by_bill(self) -> dict[str, dict[Pair, float]]:
@@ -164,8 +184,11 @@ def build(docs: list[dict], recurring: list[dict] = (), overrides: dict | None =
     for r in rows + [x for x in (*excel_rows, *expenses) if x["service"] in METERED]:
         starts[r["property"]] = min(starts.get(r["property"], r["month"]), r["month"])
     starts[COMMON] = first
-    for r in recurring:
+    for r in sorted(recurring, key=lambda r: r["valid_from"]):  # апартамент без фактури: от първия му разход
         starts.setdefault(r["property"], r["valid_from"])
+    for item in taxes:  # апартамент само с данък: по-старите години не се приемат по първата въведена
+        if item["amounts"]:
+            starts.setdefault(item["property"], f"{min(int(now[:4]), *item['amounts'])}-01")
 
     rows += _recurring(recurring, overrides or {}, horizon, starts, agreements)
     rows += _taxes(taxes, horizon, starts)
@@ -193,29 +216,16 @@ def build(docs: list[dict], recurring: list[dict] = (), overrides: dict | None =
     )
 
 
-def _covered(periods: list[tuple[date, date]]) -> set[str]:
-    """Месеците, за които има фактура: всички от първата до последната без дупките между тях.
-
-    Гледат се дните, а не кой месец е покрит донякъде. Периодите започват по средата на месеца, затова две съседни
-    фактури покриват половината от липсващата между тях.
-    """
-    def months_of(start: date, end: date) -> set[str]:
-        pieces = mm.pieces(start, end)
-        return {m for m, piece in pieces.items()
-                if len(pieces) == 1 or mm.days(*piece) / mm.days_in(m) >= mm.COVERED_SHARE}
-
-    own = set().union(*(months_of(*period) for period in periods))
-    out, reached = set(mm.span(min(own), max(own))), min(periods)[1]
-    for start, end in sorted(periods):
-        if (start - reached).days > 1:
-            out -= set(mm.pieces(reached + water.DAY, start - water.DAY)) - own
-        reached = max(reached, end)
-    return out
+def _covered(docs: list[dict]) -> set[str]:
+    """Месеците, за които има фактура: всички от първата до последната без дупките между тях."""
+    own = set().union(*map(periods.invoiced, docs))
+    empty = {m for *_, between in periods.holes(docs) for m in between}
+    return set(mm.span(min(own), max(own))) - (empty - own)
 
 
 def _metered(docs: list[dict]) -> tuple[list[dict], dict[Pair, set[str]]]:
     rows: list[dict] = []
-    periods: dict[Pair, list[tuple[date, date]]] = defaultdict(list)
+    invoices: dict[Pair, list[dict]] = defaultdict(list)
 
     # Изравнителната сторнира прогнозните фактури. От тях остава само таксата за дялово
     # разпределение, а енергията идва от изравнителната. Иначе годината се брои два пъти.
@@ -231,7 +241,7 @@ def _metered(docs: list[dict]) -> tuple[list[dict], dict[Pair, set[str]]]:
             continue
         pair = (d["property"], PROVIDERS[d["provider"]][0])
         if pair[1] != "heating" or d["doc_type"] in (INVOICE, ANNUAL):  # известие за парно без самата фактура не стига
-            periods[pair].append((d["period_start"], d["period_end"]))
+            invoices[pair].append(d)
 
         if d["doc_type"] == ANNUAL:
             for part in annual_by_month(d, by_number):
@@ -243,13 +253,13 @@ def _metered(docs: list[dict]) -> tuple[list[dict], dict[Pair, set[str]]]:
         parts = prices.parts(d)
         if (reversed_amount := reversed_by_annual.get(d["number"])) is not None:
             parts = [prices.Part("", 0.0, to_eur(d["total"] - reversed_amount, d["currency"]), None)]
-        shares = mm.spread(d["period_start"], d["period_end"])
-        for month, share in shares.items():
+        for month in d["months"]:
+            share = periods.share(d, month)
             rows += [_pdf_row(d["id"], pair, month, part, share) for part in parts]
             if fair := settled.get(d["id"]):  # разликата до изравнената сума идва от документа с реалния отчет
                 change = prices.Part("", fair.m3 - parts[0].qty, fair.amount - parts[0].amount, prices.of(d).get(""))
                 rows.append(_pdf_row(fair.closing["id"], pair, month, change, share))
-    return rows, {pair: _covered(mine) for pair, mine in periods.items()}
+    return rows, {pair: _covered(mine) for pair, mine in invoices.items()}
 
 
 def _pdf_row(doc_id: int, pair: Pair, month: str, part: prices.Part, share: float = 1.0) -> dict:
@@ -302,12 +312,6 @@ def tariff_for(rows: list[dict], month: str) -> tuple[dict, bool]:
 
 def monthly_amount(tariff: dict) -> float:
     return tariff["amount"] / 12 if tariff["per"] == "year" else tariff["amount"]
-
-
-def price_in(tariffs: list[dict], month: str) -> float:
-    """Редовната сума за месеца; 0, ако разходът още не е започнал."""
-    tariff, early = tariff_for(tariffs, month)
-    return 0.0 if early and not tariff.get("backfill", True) else monthly_amount(tariff)
 
 
 def group_recurring(recurring: list[dict]) -> dict[Pair, list[dict]]:

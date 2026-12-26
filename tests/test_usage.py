@@ -149,27 +149,14 @@ def test_short_history_does_not_raise_an_alarm(store, load):
     assert insights.spikes(store.documents(), "lyulin") == []
 
 
-# ---------- за година напред ----------
-
-def test_next_year_is_at_the_latest_price(store, load):
-    """Единайсет месеца по 0,10 и последният по 0,20: напред всичките са по 0,20."""
-    day = night = 0
-    for i, month in enumerate(mm.span("2025-12", "2026-11")):
-        rates = (0.2, 0.05) if month == "2026-11" else (0.1, 0.05)
-        load(power(i, month, 100, 40, (1000 + day, 500 + night), rates))
-        day, night = day + 100, night + 40
-    book = ledger.build(store.documents(), today=TODAY)
-    assert insights.next_year(book, [], []) == pytest.approx(12 * book.total("2026-11"), abs=0.1)
-
-
-def test_next_year_is_still_there_when_the_new_month_has_only_one_bill(store, load):
-    """Токът за декември идва две седмици преди парното. Дотогава прогнозата е по последните пълни 12 месеца."""
-    for i, month in enumerate(mm.span("2025-12", "2026-11")):
-        start, end = mm.bounds(month)
-        load(power(i, month, 100, 40, (1000 + 100 * i, 500 + 40 * i)),
-             f.toplo(f"16000000{i:02d}", start, end, hot=0.2, heating=0.3, due=end))
-    book = ledger.build(store.documents(), today=TODAY)
-    before = insights.next_year(book, [], [])
-    assert before == pytest.approx(12 * book.total("2026-11"), abs=0.1)  # с таксата за дялово разпределение
-    load(power(12, "2026-12", 100, 40, (2200, 980)))
-    assert insights.next_year(ledger.build(store.documents(), today=D(2027, 1, 10)), [], []) == pytest.approx(before)
+def test_asking_about_a_missing_month_does_not_add_it(store, load):
+    """Отговорът се помни между страниците: „колко е през май“ не бива да добави май с нула."""
+    start, end = mm.bounds("2026-11")
+    load(power(1, "2026-11", 100, 40, (1000, 500)), f.toplo("1600000001", start, end, hot=0.2, heating=0.3, due=end),
+         f.voda("0100000001", start, end, 5, issued=end, due=end))
+    docs = store.documents()
+    for found in (usage.electricity(docs, "lyulin").day, usage.heating(docs, "lyulin").heating,
+                  usage.water_months(docs, "lyulin").used):
+        assert list(found) == ["2026-11"]
+        with pytest.raises(KeyError):
+            found["2026-05"]
